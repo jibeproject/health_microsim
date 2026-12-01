@@ -64,7 +64,8 @@ options("scipen"=100, "digits"=4)
 
 # ---- All-cause mortality: rebuild the smoothed rates, or reuse the saved file ----
 # TRUE : smooth the calibrated LSOA death rates (GAM on log rate, ages 20+) for
-#        Greater Manchester's LSOAs and save them to
+#        Greater Manchester's LSOAs, rescale ages 80+ to the observed deaths,
+#        and save them to
 #        manchester/health/processed/manchester_lsoa21_mxrates_calibrated.csv
 #        (about 10 minutes).
 # FALSE: use that saved file as it is (the run says when it was saved).
@@ -890,6 +891,42 @@ if (RUN_MORTALITY_SMOOTHING) {
       df
     }) %>%
     dplyr::ungroup()
+
+  # ---- Rescale ages 80+ to the observed deaths ----
+  # The smooth curve cannot rise steeply enough at the oldest ages: it moved
+  # deaths from 85+ (-4.7%) into 80-84 (+7.1%) in Greater Manchester. That is a
+  # systematic bias, and at these ages the deaths per local authority and sex
+  # are numerous, so the smoothed rates at 80+ are scaled to the observed 2018
+  # deaths by local authority x sex x age group (80-84, 85+), as in the
+  # calibration before smoothing. Below 80 the departures (about +-6%, from
+  # smoothing out year-to-year noise between age groups) are kept: they cancel
+  # and rescaling would bring back the jumps the smoothing removed.
+  RESCALE_FROM_AGE <- 80L
+  assigned_80plus <- pop21_syoa %>%
+    dplyr::filter(lsoa21cd %in% manchester_lsoa21_syoa_cal$lsoa21cd, age >= RESCALE_FROM_AGE) %>%
+    dplyr::mutate(age_band = as.character(age_to_band(age))) %>%
+    dplyr::left_join(manchester_lsoa21_syoa_cal %>%
+                       dplyr::transmute(lsoa21cd, gender = sex, age = as.integer(age), rate_smooth),
+                     by = c("lsoa21cd", "gender", "age")) %>%
+    dplyr::group_by(LAD22CD, gender, age_band) %>%
+    dplyr::summarise(assigned = sum(population * dplyr::coalesce(rate_smooth, 0), na.rm = TRUE),
+                     .groups = "drop")
+  factors_80plus <- obs_by_lad_age %>%
+    dplyr::inner_join(assigned_80plus, by = c("LAD22CD", "gender", "age_band")) %>%
+    dplyr::mutate(factor_80plus = dplyr::if_else(observed > 0 & assigned > 0, observed / assigned, 1)) %>%
+    dplyr::select(LAD22CD, sex = gender, age_band, factor_80plus)
+  message("Rescaling factors at ages 80+ (local authority x sex x age group):")
+  print(summary(factors_80plus$factor_80plus))
+
+  manchester_lsoa21_syoa_cal <- manchester_lsoa21_syoa_cal %>%
+    dplyr::mutate(age_band = as.character(age_to_band(age))) %>%
+    dplyr::left_join(factors_80plus, by = c("LAD22CD", "sex", "age_band")) %>%
+    dplyr::mutate(
+      rate_smooth = dplyr::if_else(age >= RESCALE_FROM_AGE & !is.na(factor_80plus),
+                                   rate_smooth * factor_80plus, rate_smooth),
+      rate1000    = rate_smooth * 1000
+    ) %>%
+    dplyr::select(-factor_80plus)
 
   # ---- Post-smoothing calibration check (Greater Manchester) ----
   rates_sm <- manchester_lsoa21_syoa_cal %>%
