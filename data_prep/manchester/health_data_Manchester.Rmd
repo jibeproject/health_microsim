@@ -1170,7 +1170,7 @@ The main transformations are:
 ## Load and combine GBD England data
 
 ```{r disease-load}
-gbd <- read.csv(here("manchester/health/original/GBD/england_northwest.csv")) %>%
+gbd <- read_csv(here("manchester/health/original/gbd/england_northwest.csv")) %>%
   rename(measure  = measure_name,  location = location_name,
          sex      = sex_name,      age      = age_name,
          cause    = cause_name,    metric   = metric_name) %>%

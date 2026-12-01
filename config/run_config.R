@@ -25,7 +25,7 @@
 library(here)
 source(here("config/paths.R"))           # JIBE_ROOT, MANCHESTER_ROOT, LOCAL_DATA
 
-RUN_NAME <- "health_and_accidents_140926"   # folder under scenOutput/ of the Java run
+RUN_NAME <- "261126_normalisation"   # folder under scenOutput/ of the Java run
 
 RUN_DIR <- file.path(MANCHESTER_ROOT, "scenOutput", RUN_NAME)
 RR_ROOT <- file.path(RUN_DIR, "RR")
