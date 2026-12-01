@@ -12,10 +12,9 @@ library(here)
 # Synthetic population baseline: the reference scenario's person file of the
 # Java run set in config/run_config.R (only id, age, gender and zone are used,
 # which are the same in every run of the same synthetic population)
-source(here("config/run_config.R"))      # RUN_NAME, rr_file(), ZONES_FILE
-message("Population from run ", RUN_NAME, ": ", rr_file("reference"))
-synth_pop <- read_csv(rr_file("reference"), show_col_types = FALSE,
-                      col_select = c(id, age, gender, zone))
+source(here("config/run_config.R"))      # RUN_NAME, REF_SCENARIO, rr_file(), read_pp_rr(), ZONES_FILE
+message("Population from run ", RUN_NAME, ": ", rr_file(REF_SCENARIO))
+synth_pop <- read_pp_rr(rr_file(REF_SCENARIO), cols = c("id", "age", "gender", "zone"))
 
 # Zones data
 
