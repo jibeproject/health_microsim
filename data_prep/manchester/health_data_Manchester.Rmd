@@ -1388,6 +1388,48 @@ ndrs_rrs <- ndrs %>%
   ) %>%
   select(cancer, imd_quintile, RR_ndrs)
 
+# ---- Normalise each cancer's ratios to the North West average ----
+# RR_ndrs is a ratio of age-gender-standardised rates (quintile / all quintiles),
+# so its population-weighted mean over the North West is only approximately 1.
+# Divide by that mean so it is exactly 1, as RR_nw is for the other diseases:
+# the GM rates then keep the GBD North West level exactly, and only the
+# deprivation gradient comes from NDRS. Weights: the North West population
+# (ONS mid-2018, all ages, both sexes) in each national IMD quintile, the same
+# all-age population weighting used to normalise RR_nw.
+nw_quintile_weights <- population_england %>%
+  dplyr::filter(lsoa_code %in% nw_lsoa11) %>%
+  dplyr::group_by(lsoa_code) %>%
+  dplyr::summarise(population = sum(population, na.rm = TRUE), .groups = "drop") %>%
+  dplyr::inner_join(deprivation_lsoa11 %>%
+                      dplyr::transmute(lsoa_code = lsoa11_code,
+                                       imd_quintile = as.integer(ceiling(imd_decile / 2))),
+                    by = "lsoa_code") %>%
+  dplyr::group_by(imd_quintile) %>%
+  dplyr::summarise(population = sum(population), .groups = "drop") %>%
+  dplyr::mutate(weight = population / sum(population))
+stopifnot(nrow(nw_quintile_weights) == 5, abs(sum(nw_quintile_weights$weight) - 1) < 1e-12)
+message("North West population share by national IMD quintile:")
+print(nw_quintile_weights)
+
+ndrs_nw_mean <- ndrs_rrs %>%
+  dplyr::inner_join(nw_quintile_weights, by = "imd_quintile") %>%
+  dplyr::group_by(cancer) %>%
+  dplyr::summarise(nw_mean_before = sum(weight * RR_ndrs), .groups = "drop")
+message("Population-weighted North West mean of RR_ndrs before normalising (1 = exact):")
+print(as.data.frame(ndrs_nw_mean), row.names = FALSE, digits = 4)
+
+ndrs_rrs <- ndrs_rrs %>%
+  dplyr::left_join(ndrs_nw_mean, by = "cancer") %>%
+  dplyr::mutate(RR_ndrs = RR_ndrs / nw_mean_before) %>%
+  dplyr::select(cancer, imd_quintile, RR_ndrs)
+
+# Check: now exactly 1 for every cancer
+ndrs_nw_check <- ndrs_rrs %>%
+  dplyr::inner_join(nw_quintile_weights, by = "imd_quintile") %>%
+  dplyr::group_by(cancer) %>%
+  dplyr::summarise(nw_mean = sum(weight * RR_ndrs), .groups = "drop")
+stopifnot(all(abs(ndrs_nw_check$nw_mean - 1) < 1e-10))
+
 # NDRS "NDRS main" cancer group -> GBD cause name used in gbdpyr_interp.
 # Blood cancer maps to two GBD causes, so the join duplicates its RR onto both.
 # NDRS groups with no GBD counterpart (anus, brain, kidney, pancreas, ...) and
@@ -1464,7 +1506,7 @@ p <- ggplot(d, aes(imd_quintile, RR_ndrs, group = cause)) +
   scale_colour_viridis_d(option = "C", end = .85) +
   labs(
    
-    subtitle = "NDRS North West, 2017–2019. Each quintile relative to the North West average (RR = 1). Labels give the quintile 1 : quintile 5 ratio.",
+    subtitle = "NDRS North West, 2017–2019. Each quintile relative to the North West average (RR = 1, population-weighted). Labels give the quintile 1 : quintile 5 ratio.",
     x = "IMD quintile   (1 = most deprived)",
     y = "Incidence rate ratio",
  ) +
