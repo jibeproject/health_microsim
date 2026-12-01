@@ -36,6 +36,8 @@ all_cause_pm <- combined_dose %>%
 
 write.csv(all_cause_pm, "health/all_cause_pm.csv")
 
+
+
 ## Disease incidence from Forastiere et al., 2024 for ERFs rated as A from the overall confidence assessment. 
 ## The authors, in the absence of shape for the CRFs from the studies, indicated that linear CRFs could be assumed. 
 
@@ -259,6 +261,24 @@ library(ggplot2)
 ggplot(stroke_ndvi, aes(x = dose, y = rr, color = outcome)) +
   geom_line()
 
+#  depression from Liu et al 2023. 0.1 unit increase in NDVI was linked to a lower risk of depression (merged OR (95% CI) =
+# 0.931 (0.887, 0.977))
+
+rr_depression_ndvi <- 0.931
+
+depression_ndvi <- dose_ndvi %>% 
+  select(dose) %>%
+  mutate(rr = as.numeric(exp(log(rr_depression_ndvi) * dose / 0.1))) %>% 
+  mutate(rr = case_when(
+    dose == 0 ~ 1,
+    TRUE ~ rr          # For all other cases, keep the calculated rr
+  )) %>%
+  mutate(outcome="depression")
+
+write.csv(depression_ndvi, "health/depression_ndvi.csv")
+
+ggplot(depression_ndvi, aes(x = dose, y = rr, color = outcome)) +
+  geom_line()
 
 # Diabetes incidence rr=0.9 (0.87, 0.92) per 0.12 NDVI increase. Clark et al 2017
 

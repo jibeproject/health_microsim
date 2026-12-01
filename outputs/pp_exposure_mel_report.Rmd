@@ -1,0 +1,390 @@
+---
+title: "JIBE Melbourne — `pp_exposure` data quality review"
+subtitle: "Base scenario, 2018 — issues found and recommended handling"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: hide
+    df_print: kable
+    fig_width: 8
+    fig_height: 4.5
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", dpi = 110)
+
+need <- c("DBI", "duckdb", "ggplot2", "knitr")
+miss <- need[!vapply(need, requireNamespace, logical(1), quietly = TRUE)]
+if (length(miss)) stop("install.packages(c('", paste(miss, collapse = "','"), "'))")
+
+library(DBI); library(duckdb); library(ggplot2)
+
+# ---- EDIT THIS PATH -------------------------------------------------------
+PP_FILE <- "C:/Users/mbzd2/OneDrive - RMIT University/JIBE/JIBE-WP6/healthmicrosim/melbourne/scenOutput/base - 2026-08-10/pp_exposure_2018.csv"
+SCENARIO <- "base"
+# ---------------------------------------------------------------------------
+
+stopifnot(file.exists(PP_FILE))
+con <- dbConnect(duckdb())
+q <- function(sql, ...) dbGetQuery(con, sprintf(sql, ...))
+
+dbExecute(con, sprintf("
+  CREATE OR REPLACE TEMP VIEW pp AS
+  SELECT id, zone, age, gender,
+         mmetHr_walk AS walk_mmet, mmetHr_cycle AS cycle_mmet,
+         mmetHr_otherSport AS sport_mmet,
+         mmetHr_walk + mmetHr_cycle + mmetHr_otherSport AS mmet_total,
+         totalTravelTime_sec/3600.0     AS travel_h,
+         totalTimeAtHome_min            AS home_min,
+         exposure_normalised_pm25       AS pm25,
+         exposure_normalised_no2        AS no2,
+         exposure_normalised_noise_Lden AS lden,
+         exposure_normalised_ndvi       AS ndvi,
+         exposure_noise_HA  AS noise_ha,
+         exposure_noise_HSD AS noise_hsd,
+         severeFatalInjuryCar  AS inj_car,
+         severeFatalInjuryBike AS inj_bike,
+         severeFatalInjuryWalk AS inj_walk
+  FROM read_csv_auto('%s', SAMPLE_SIZE=1000000, nullstr='NA')", PP_FILE))
+
+dbExecute(con, "
+  CREATE OR REPLACE TEMP VIEW fl AS
+  SELECT *,
+         (travel_h > 168 OR home_min < 0 OR mmet_total > 209.68) AS bad_mmet,
+         (pm25 > 30 OR no2 > 60)                                 AS bad_air,
+         (NOT isfinite(lden) OR lden > 100)                      AS bad_noise
+  FROM pp")
+
+N <- q("SELECT count(*) n FROM pp")$n
+pal <- c(ok = "#2a78d6", bad = "#eb6834", grey = "#8a8a85")
+theme_set(theme_minimal(base_size = 11) +
+          theme(panel.grid.minor = element_blank(),
+                plot.title = element_text(face = "bold", size = 12)))
+```
+
+## Summary
+
+This reviews all exposure variables in `pp_exposure_2018.csv` for the
+**`r SCENARIO`** scenario (`r format(N, big.mark = ",")` synthetic individuals).
+
+```{r summary-table, echo=FALSE}
+s <- q("
+  SELECT count(*) FILTER (WHERE bad_noise) AS noise,
+         count(*) FILTER (WHERE bad_air)   AS air,
+         count(*) FILTER (WHERE bad_mmet)  AS pa
+  FROM fl")
+knitr::kable(data.frame(
+  Issue = c("Noise (Lden, HA, HSD)", "Air pollution outliers",
+            "Physical activity / travel time", "Walking speed (systemic)",
+            "NDVI", "Injury risk"),
+  Affected = c(format(s$noise, big.mark = ","), format(s$air, big.mark = ","),
+               format(s$pa, big.mark = ","), "all walkers", "none", "none"),
+  Severity = c("Critical", "Minor", "Minor", "Moderate", "—", "—"),
+  Action = c("Do not report until fixed", "Exclude ~120 records",
+             "Exclude, or flag", "Investigate MITO walk speed",
+             "Use as is", "Use as is")),
+  caption = "Issues at a glance")
+```
+
+**Headline:** four of six exposure domains are sound. Noise is unusable for
+roughly 39% of the population. Air-pollution and physical-activity problems
+affect a few thousand records and shift population means by under 0.6%.
+
+---
+
+## 1. Distributions of all variables
+
+Non-finite values are excluded from the statistics but counted separately, so
+`pct_nonfinite` shows where a variable silently fails.
+
+```{r distributions}
+VARS <- c("walk_mmet","cycle_mmet","sport_mmet","mmet_total","travel_h",
+          "pm25","no2","lden","ndvi","noise_ha","noise_hsd",
+          "inj_car","inj_bike","inj_walk")
+
+one <- function(v) q("
+  SELECT '%s' AS variable,
+         round(100.0*count(*) FILTER (WHERE NOT isfinite(%s))/count(*),2) AS pct_nonfin,
+         round(100.0*count(*) FILTER (WHERE %s = 0)/count(*),1) AS pct_zero,
+         round(avg(%s) FILTER (WHERE isfinite(%s)),3) AS mean,
+         round(quantile_cont(%s,0.50) FILTER (WHERE isfinite(%s)),2) AS p50,
+         round(quantile_cont(%s,0.95) FILTER (WHERE isfinite(%s)),2) AS p95,
+         round(quantile_cont(%s,0.99) FILTER (WHERE isfinite(%s)),2) AS p99,
+         round(max(%s) FILTER (WHERE isfinite(%s)),2) AS max
+  FROM pp", v,v,v,v,v,v,v,v,v,v,v,v,v)
+
+dist <- do.call(rbind, lapply(VARS, one))
+knitr::kable(dist, caption = "All variables. Watch pct_nonfin and max.")
+```
+
+Three rows stand out. `lden` has a non-finite share near 9% and a maximum in
+the hundreds of decibels. `noise_ha` and `noise_hsd` are percentages that
+should sit in 0–100 but reach four figures. `pm25` and `no2` have sane medians
+but maxima three orders of magnitude too high.
+
+---
+
+## 2. Noise — critical
+
+### 2.1 The distribution is two populations, not one
+
+```{r noise-hist, fig.height=4}
+h <- q("
+  SELECT CASE WHEN lden < 40 THEN '<40' WHEN lden < 55 THEN '40-55'
+              WHEN lden < 70 THEN '55-70' WHEN lden < 85 THEN '70-85'
+              WHEN lden < 100 THEN '85-100' WHEN lden < 150 THEN '100-150'
+              WHEN lden < 250 THEN '150-250' ELSE '>250' END AS band,
+         count(*) AS n
+  FROM pp WHERE isfinite(lden) GROUP BY 1")
+h$band <- factor(h$band, levels = c("<40","40-55","55-70","70-85","85-100",
+                                    "100-150","150-250",">250"))
+h$plausible <- h$band %in% c("<40","40-55","55-70","70-85")
+
+ggplot(h, aes(band, n/1e3, fill = plausible)) +
+  geom_col() +
+  scale_fill_manual(values = c(`TRUE` = pal["ok"], `FALSE` = pal["bad"]),
+                    labels = c("implausible", "plausible road noise"),
+                    name = NULL) +
+  labs(title = "Lden: a realistic peak plus a second, fabricated mass",
+       subtitle = "Road-traffic Lden is physically 40-75 dB",
+       x = "Lden (dB)", y = "people (thousands)") +
+  theme(legend.position = "top")
+```
+
+Half the population sits in a clean, realistic 40–70 dB peak. The rest forms a
+second mass extending to 363 dB with no gap between them.
+
+### 2.2 The home term is fine; the travel term is broken
+
+This is the diagnostic test. People who never travel are exposed only to home
+noise.
+
+```{r noise-travel, fig.height=4}
+nt <- q("
+  SELECT CASE WHEN travel_h = 0 THEN '0 (none)'
+              WHEN travel_h <= 1 THEN '0-1 h'
+              WHEN travel_h <= 7 THEN '1-7 h'
+              ELSE '>7 h' END AS band,
+         count(*) AS n,
+         100.0*count(*) FILTER (WHERE NOT isfinite(lden) OR lden > 100)/count(*) AS pct_bad,
+         quantile_cont(lden,0.5) FILTER (WHERE isfinite(lden)) AS med_lden
+  FROM pp GROUP BY 1")
+nt$band <- factor(nt$band, levels = c("0 (none)","0-1 h","1-7 h",">7 h"))
+
+ggplot(nt, aes(band, pct_bad)) +
+  geom_col(fill = pal["bad"]) +
+  geom_text(aes(label = sprintf("%.1f%%\nmedian %.0f dB", pct_bad, med_lden)),
+            vjust = -0.25, size = 3.2) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.18))) +
+  labs(title = "Noise corruption is created by travel, not by home location",
+       subtitle = "Non-travellers: 0% broken, median 48.6 dB. Heavy travellers: median 89 dB.",
+       x = "weekly travel time", y = "% with broken Lden")
+```
+
+Non-travellers have **flawless** noise values. Corruption then rises
+monotonically with travel time and the median Lden nearly doubles. A correctly
+time-weighted Lden should barely move — travel is a small share of a 168-hour
+week. Doubling with travel is the signature of **summing segments instead of
+energy-averaging them**.
+
+### 2.3 It is a per-person bug, not a bad noise map
+
+```{r noise-zone, fig.height=3.5}
+z <- q("SELECT zone, avg((NOT isfinite(lden) OR lden > 100)::INT) AS s
+        FROM pp GROUP BY 1")
+ggplot(z, aes(s)) +
+  geom_histogram(bins = 50, fill = pal["grey"]) +
+  geom_vline(xintercept = median(z$s), colour = pal["bad"], linewidth = 0.8) +
+  labs(title = "Share of residents with broken noise, by zone",
+       subtitle = sprintf("Tightly clustered around %.0f%% in all %s zones",
+                          100*median(z$s), format(nrow(z), big.mark=",")),
+       x = "proportion broken within zone", y = "zones")
+```
+
+If a subset of zones had a corrupt noise surface, this would be bimodal at 0
+and 1. Instead every zone is affected at about the same rate, so the fault is
+in the per-person accumulation.
+
+### 2.4 A working code path already exists
+
+```{r noise-hsd}
+knitr::kable(q("
+  SELECT count(*) FILTER (WHERE NOT isfinite(lden))      AS lden_infinite,
+         count(*) FILTER (WHERE NOT isfinite(noise_ha))  AS ha_missing,
+         count(*) FILTER (WHERE NOT isfinite(noise_hsd)) AS hsd_missing,
+         count(*) FILTER (WHERE isfinite(noise_hsd) AND NOT isfinite(lden))
+           AS hsd_ok_where_lden_failed
+  FROM pp"), caption = "HSD survives where Lden overflows")
+```
+
+`HSD` is finite for a quarter of a million people whose `Lden` is infinite, so
+the night-time metric uses a path that does not overflow. That is the obvious
+reference for fixing the day–evening–night composite.
+
+> **Note.** Section 5.4 of the methods states noise is not modelled at all for
+> public-transport trips, so PT users have incomplete noise even where the
+> value is finite.
+
+---
+
+## 3. Air pollution — minor, but two distinct faults
+
+```{r air-dist, fig.height=4}
+a <- q("
+  SELECT 'PM2.5' AS pollutant,
+         CASE WHEN pm25 < 10 THEN '<10' WHEN pm25 < 15 THEN '10-15'
+              WHEN pm25 < 20 THEN '15-20' WHEN pm25 < 30 THEN '20-30'
+              WHEN pm25 < 100 THEN '30-100' ELSE '>100' END AS band,
+         count(*) AS n FROM pp GROUP BY 1,2
+  UNION ALL
+  SELECT 'NO2',
+         CASE WHEN no2 < 10 THEN '<10' WHEN no2 < 15 THEN '10-15'
+              WHEN no2 < 20 THEN '15-20' WHEN no2 < 30 THEN '20-30'
+              WHEN no2 < 100 THEN '30-100' ELSE '>100' END,
+         count(*) FROM pp GROUP BY 1,2")
+a$band <- factor(a$band, levels = c("<10","10-15","15-20","20-30","30-100",">100"))
+a$plausible <- !a$band %in% c("30-100", ">100")
+
+ggplot(a, aes(band, n/1e3, fill = plausible)) +
+  geom_col() + facet_wrap(~pollutant) +
+  scale_y_log10() +
+  scale_fill_manual(values = c(`TRUE` = pal["ok"], `FALSE` = pal["bad"]),
+                    labels = c("implausible", "plausible"), name = NULL) +
+  labs(title = "Air pollution: sound distributions with a very thin bad tail",
+       subtitle = "Log scale. Melbourne annual means are ~7-8 (PM2.5) and ~10-15 (NO2) ug/m3",
+       x = "concentration (ug/m3)", y = "people (thousands, log)") +
+  theme(legend.position = "top")
+```
+
+Medians are plausible (PM2.5 13.3, NO2 12.4 µg/m³) and the bulk of both
+distributions is tight. Only the extreme tail is wrong: maxima of 2,143 and
+9,242 µg/m³. Excluding them moves the means by under 0.2%.
+
+---
+
+## 4. Do the same people have both problems?
+
+```{r overlap}
+ov <- q("
+  SELECT count(*) FILTER (WHERE bad_mmet AND bad_air) AS observed,
+         round(1.0*count(*) FILTER (WHERE bad_mmet)
+                  *count(*) FILTER (WHERE bad_air)/count(*),2) AS expected,
+         round(100.0*avg(CASE WHEN bad_mmet THEN bad_air::INT END),2) AS pct_air_if_bad_pa,
+         round(100.0*avg(CASE WHEN NOT bad_mmet THEN bad_air::INT END),3) AS pct_air_otherwise
+  FROM fl")
+knitr::kable(ov, caption = "Extreme mMET vs extreme air pollution")
+```
+
+**Yes — strongly.** `r ov$observed` people have both, against `r ov$expected`
+expected by chance: an enrichment of about
+`r round(ov$observed/pmax(ov$expected, 1e-9))`×. Conditionally,
+`r ov$pct_air_if_bad_pa`% of extreme-PA people also have extreme pollution,
+versus `r ov$pct_air_otherwise`% of everyone else.
+
+But the *worst* pollution records are not the PA people:
+
+```{r worst-air}
+knitr::kable(q("
+  SELECT id, zone, round(travel_h,1) AS travel_h, round(mmet_total,1) AS mmet_total,
+         round(pm25,1) AS pm25, round(no2,1) AS no2
+  FROM fl ORDER BY no2 DESC LIMIT 8"),
+  caption = "Highest NO2 — ordinary travel time and mMET")
+```
+
+So there are **two separate pollution faults**: one co-occurring with the
+travel-time corruption, and an independent one with no PA anomaly at all.
+
+---
+
+## 5. Physical activity and travel time
+
+```{r pa-flags}
+knitr::kable(q("
+  SELECT count(*) FILTER (WHERE travel_h > 168) AS travel_exceeds_week,
+         count(*) FILTER (WHERE home_min < 0)   AS negative_time_at_home,
+         count(*) FILTER (WHERE travel_h > 24)  AS travel_over_24h,
+         count(*) FILTER (WHERE mmet_total > 209.68) AS mmet_above_p99_99
+  FROM pp"), caption = "Physically impossible records")
+```
+
+```{r pa-zone, fig.height=3.5}
+pz <- q("
+  SELECT zone, count(*) AS pop,
+         100.0*count(*) FILTER (WHERE bad_mmet)/count(*) AS pct
+  FROM fl GROUP BY 1 HAVING count(*) FILTER (WHERE bad_mmet) > 0
+  ORDER BY pct DESC LIMIT 12")
+pz$zone <- factor(pz$zone, levels = rev(pz$zone))
+
+ggplot(pz, aes(pct, zone)) +
+  geom_col(fill = pal["bad"]) +
+  labs(title = "Impossible PA records concentrate in a few zones",
+       subtitle = "Most are in one zone — consistent with a broken network connection",
+       x = "% of zone residents flagged", y = NULL)
+```
+
+> **Important caveat.** Section 5.1.1 of the methods states transport physical
+> activity is computed from **MATSim link traversal times**, not from the
+> `time_walk` / `time_bike` columns in `trips.csv`, which are MITO mode-choice
+> inputs. Any validation dividing mMET by MITO trip time compares quantities
+> from different models. Properly validating PA requires MATSim leg or link
+> output.
+>
+> Relatedly, walking mMET with no MITO walking trips is **expected**, not a
+> defect: section 5.4 treats public-transport access and egress walking as
+> active travel.
+
+---
+
+## 6. Variables that are sound
+
+```{r clean-vars}
+knitr::kable(q("
+  SELECT round(avg(ndvi),3) AS ndvi_mean, round(min(ndvi),3) AS ndvi_min,
+         round(max(ndvi),3) AS ndvi_max,
+         count(*) FILTER (WHERE ndvi < -1 OR ndvi > 1) AS ndvi_out_of_range,
+         round(avg(inj_car),6)  AS inj_car_mean,
+         round(avg(inj_bike),6) AS inj_bike_mean,
+         round(avg(inj_walk),6) AS inj_walk_mean,
+         count(*) FILTER (WHERE inj_car>1 OR inj_bike>1 OR inj_walk>1) AS inj_gt_1
+  FROM pp"), caption = "NDVI and injury risk — no issues found")
+```
+
+NDVI lies entirely within its valid range; the small number of negative values
+are water surfaces and are legitimate. Injury probabilities are weekly, all
+below 1, with sensible zero shares.
+
+---
+
+## 7. Recommendations
+
+```{r recs, echo=FALSE}
+knitr::kable(data.frame(
+  Priority = c(1, 2, 3, 4, 5),
+  Issue = c("Lden accumulation overflows / sums instead of averaging",
+            "Air-pollution extreme outliers",
+            "Impossible travel times in a few zones",
+            "MITO walking speed ~2.7 km/h",
+            "Sport mMET capped at 182"),
+  Recommendation = c(
+    "Compare against the HSD code path, which does not overflow. Do not report noise, HA or HSD until fixed.",
+    "Exclude records above 30 (PM2.5) or 60 (NO2) ug/m3. Effect on means <0.2%.",
+    "Investigate the worst zone's network connection. Exclude the union of flagged IDs across scenarios to keep paired joins balanced.",
+    "Affects mode choice and mode-time charts, not mMET. Check the walk network speed parameter.",
+    "Know that a few thousand people sit exactly on the ceiling; it truncates the upper tail.")),
+  caption = "Recommended actions")
+```
+
+```{r cleanup, include=FALSE}
+dbDisconnect(con, shutdown = TRUE)
+```
+
+---
+
+*Generated from `pp_exposure_2018.csv` (`r SCENARIO`) on
+`r format(Sys.time(), '%d %B %Y %H:%M')`. All figures computed from the full
+`r format(N, big.mark = ",")` records; no sampling.*

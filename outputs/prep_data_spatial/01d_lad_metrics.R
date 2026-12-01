@@ -16,15 +16,8 @@ to_install <- pkgs[!pkgs %in% rownames(installed.packages())]
 if (length(to_install)) install.packages(to_install)
 invisible(lapply(pkgs, library, character.only = TRUE))
 
-source(here::here("config/paths.R"))   # ZONES_FILE: the Manchester zone system
-zone_path <- ZONES_FILE
-
-scenarios <- c(
-  base       = "outputs/prep_data_spatial/data/pp_exposure_2021_base_220526.csv",
-  goDutch    = "outputs/prep_data_spatial/data/pp_exposure_2021_goDutch_260526.csv",
-  green      = "outputs/prep_data_spatial/data/pp_exposure_2021_green_260526.csv",
-  safeStreet = "outputs/prep_data_spatial/data/pp_exposure_2021_safeStreet_260526.csv"
-)
+source(here::here("outputs/prep_data_spatial/00_paths.R"))   # zone_path, scenarios, pp/hh/dd paths
+check_inputs(c(zone_path, scenarios))
 
 # which metrics get percentiles vs mean-only (MUST match 01_preprocess_medians.R)
 pctile_metrics <- c(
@@ -37,9 +30,18 @@ pctile_metrics <- c(
 mean_metrics   <- c("exposure_noise_HA", "exposure_noise_HSD")
 mmets_sql <- "(e.mmetHr_walk + e.mmetHr_cycle + e.mmetHr_otherSport)"
 
-con <- dbConnect(duckdb::duckdb())
-on.exit(dbDisconnect(con, shutdown = TRUE), add = TRUE)
-dbExecute(con, "PRAGMA temp_directory='duckdb_tmp';")
+# Spill-to-disk dir for large sorts/quantiles. Absolute path outside OneDrive
+# (tempdir()), created up front and set at connect time, so DuckDB never has to
+# create or switch it mid-session.
+duckdb_tmp <- file.path(tempdir(), "duckdb_tmp")
+dir.create(duckdb_tmp, showWarnings = FALSE, recursive = TRUE)
+
+# NOTE: no on.exit() here. When the script is run with source(), a top-level
+# on.exit() fires as soon as that line finishes, which shut the database down
+# before the first query. We disconnect explicitly at the end instead.
+con <- dbConnect(duckdb::duckdb(
+  config = list(temp_directory = normalizePath(duckdb_tmp, winslash = "/"))
+))
 
 # zone -> LAD lookup (one row per OA), registered for the per-person join
 zones_lkp <- readr::read_csv(zone_path, show_col_types = FALSE) |>
@@ -183,3 +185,5 @@ saveRDS(list(wide = ladg, long = ladg_long),
         "outputs/app/maps/lad_metrics_by_gender.rds")
 message("Saved outputs/app/maps/lad_metrics_by_gender.rds (", nrow(ladg_long), " long rows)")
 print(utils::head(ladg_long, 12))
+
+dbDisconnect(con, shutdown = TRUE)
