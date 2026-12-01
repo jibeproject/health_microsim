@@ -637,6 +637,25 @@ print(rr_norm_check)
 stopifnot(all(abs(rr_norm_check$RR_over_england - 1) < 1e-8))
 stopifnot(all(abs(rr_norm_check$RR_nw_over_nw   - 1) < 1e-8))
 
+# ---- RR_nw where most disease occurs: North West population aged 65+ ----
+# RR_nw averages exactly 1 over the North West's all-age population. The eight
+# diseases it is applied to occur mostly at older ages, where the population is
+# less deprived, so its mean there can be below 1, and those diseases then come
+# out below the GBD North West level by that much. Report it.
+old_bands <- c("65 to 69", "70 to 74", "75 to 79", "80 to 84", "over 85")
+rr_nw_65plus <- population_england %>%
+  dplyr::filter(lsoa_code %in% nw_lsoa11, age %in% old_bands) %>%
+  dplyr::group_by(lsoa_code, gender) %>%
+  dplyr::summarise(pop_65plus = sum(population, na.rm = TRUE), .groups = "drop") %>%
+  dplyr::inner_join(england_lsoa_deaths %>% dplyr::select(lsoa_code, gender, RR_nw),
+                    by = c("lsoa_code", "gender")) %>%
+  dplyr::group_by(gender) %>%
+  dplyr::summarise(RR_nw_mean_all_ages = 1,
+                   RR_nw_mean_65plus   = stats::weighted.mean(RR_nw, pop_65plus, na.rm = TRUE),
+                   .groups = "drop")
+message("RR_nw averaged over the North West population aged 65+ (1 = no shift):")
+print(rr_nw_65plus)
+
 # GM's mean of the disease-side multiplier -- report this in the methods.
 rr_gm_check <- england_lsoa_deaths %>%
   dplyr::left_join(msoa %>% dplyr::select(LSOA11CD, LAD11NM) %>% dplyr::distinct(),
@@ -1388,48 +1407,6 @@ ndrs_rrs <- ndrs %>%
   ) %>%
   select(cancer, imd_quintile, RR_ndrs)
 
-# ---- Normalise each cancer's ratios to the North West average ----
-# RR_ndrs is a ratio of age-gender-standardised rates (quintile / all quintiles),
-# so its population-weighted mean over the North West is only approximately 1.
-# Divide by that mean so it is exactly 1, as RR_nw is for the other diseases:
-# the GM rates then keep the GBD North West level exactly, and only the
-# deprivation gradient comes from NDRS. Weights: the North West population
-# (ONS mid-2018, all ages, both sexes) in each national IMD quintile, the same
-# all-age population weighting used to normalise RR_nw.
-nw_quintile_weights <- population_england %>%
-  dplyr::filter(lsoa_code %in% nw_lsoa11) %>%
-  dplyr::group_by(lsoa_code) %>%
-  dplyr::summarise(population = sum(population, na.rm = TRUE), .groups = "drop") %>%
-  dplyr::inner_join(deprivation_lsoa11 %>%
-                      dplyr::transmute(lsoa_code = lsoa11_code,
-                                       imd_quintile = as.integer(ceiling(imd_decile / 2))),
-                    by = "lsoa_code") %>%
-  dplyr::group_by(imd_quintile) %>%
-  dplyr::summarise(population = sum(population), .groups = "drop") %>%
-  dplyr::mutate(weight = population / sum(population))
-stopifnot(nrow(nw_quintile_weights) == 5, abs(sum(nw_quintile_weights$weight) - 1) < 1e-12)
-message("North West population share by national IMD quintile:")
-print(nw_quintile_weights)
-
-ndrs_nw_mean <- ndrs_rrs %>%
-  dplyr::inner_join(nw_quintile_weights, by = "imd_quintile") %>%
-  dplyr::group_by(cancer) %>%
-  dplyr::summarise(nw_mean_before = sum(weight * RR_ndrs), .groups = "drop")
-message("Population-weighted North West mean of RR_ndrs before normalising (1 = exact):")
-print(as.data.frame(ndrs_nw_mean), row.names = FALSE, digits = 4)
-
-ndrs_rrs <- ndrs_rrs %>%
-  dplyr::left_join(ndrs_nw_mean, by = "cancer") %>%
-  dplyr::mutate(RR_ndrs = RR_ndrs / nw_mean_before) %>%
-  dplyr::select(cancer, imd_quintile, RR_ndrs)
-
-# Check: now exactly 1 for every cancer
-ndrs_nw_check <- ndrs_rrs %>%
-  dplyr::inner_join(nw_quintile_weights, by = "imd_quintile") %>%
-  dplyr::group_by(cancer) %>%
-  dplyr::summarise(nw_mean = sum(weight * RR_ndrs), .groups = "drop")
-stopifnot(all(abs(ndrs_nw_check$nw_mean - 1) < 1e-10))
-
 # NDRS "NDRS main" cancer group -> GBD cause name used in gbdpyr_interp.
 # Blood cancer maps to two GBD causes, so the join duplicates its RR onto both.
 # NDRS groups with no GBD counterpart (anus, brain, kidney, pancreas, ...) and
@@ -1459,6 +1436,65 @@ if (length(unmatched)) {
 ndrs_rrs_mapped <- ndrs_rrs %>%
   inner_join(ndrs_to_gbd, by = "cancer", relationship = "many-to-many") %>%
   select(cause = gbd_cause, imd_quintile, RR_ndrs)
+
+# ---- Normalise each cancer's ratios to the North West, weighted by expected cases ----
+# RR_ndrs is a ratio of age-gender-standardised rates (quintile / all quintiles).
+# Its denominator is effectively weighted by where the cases occur: mostly at
+# older ages, where the population is less deprived than at all ages. So the
+# ratios are normalised the same way: weights are each quintile's share of the
+# North West's expected cases of that cancer (ONS mid-2018 North West population
+# by national IMD quintile x 5-year age band x sex, times the GBD North West
+# incidence rate). Dividing by the weighted mean keeps the North West's expected
+# cases exactly, and leaves the quintile 1 : quintile 5 ratio unchanged.
+# (All-age population weights would over-weight quintile 1 and cut cancers with
+# a steep deprivation gradient: about 8% for lung cancer.)
+nw_pop_quintile_age <- population_england %>%
+  dplyr::filter(lsoa_code %in% nw_lsoa11) %>%
+  dplyr::inner_join(deprivation_lsoa11 %>%
+                      dplyr::transmute(lsoa_code = lsoa11_code,
+                                       imd_quintile = as.integer(ceiling(imd_decile / 2))),
+                    by = "lsoa_code") %>%
+  dplyr::mutate(from_age = as.integer(sub(" .*", "", sub("^over ", "", age))),   # "05 to 09" -> 5, "over 85" -> 85
+                sex      = dplyr::if_else(gender == "Males", "Male", "Female")) %>%
+  dplyr::group_by(imd_quintile, sex, from_age) %>%
+  dplyr::summarise(population = sum(population, na.rm = TRUE), .groups = "drop")
+
+# GBD North West incidence by 5-year band (85+ population takes the 85-89 rate)
+nw_incidence <- gbdp %>%
+  dplyr::filter(measure == "Incidence", cause %in% unique(ndrs_rrs_mapped$cause)) %>%
+  dplyr::select(cause, sex, from_age, rate_1)
+
+ndrs_case_weights <- nw_pop_quintile_age %>%
+  dplyr::inner_join(nw_incidence, by = c("sex", "from_age"), relationship = "many-to-many") %>%
+  dplyr::group_by(cause, imd_quintile) %>%
+  dplyr::summarise(expected = sum(population * rate_1, na.rm = TRUE), .groups = "drop") %>%
+  dplyr::group_by(cause) %>%
+  dplyr::mutate(weight = expected / sum(expected)) %>%
+  dplyr::ungroup()
+stopifnot(all(dplyr::count(ndrs_case_weights, cause)$n == 5))
+
+message("Share of the North West's expected cases by national IMD quintile:")
+print(as.data.frame(tidyr::pivot_wider(ndrs_case_weights %>% dplyr::select(cause, imd_quintile, weight),
+                                       names_from = imd_quintile, values_from = weight,
+                                       names_prefix = "Q")), row.names = FALSE, digits = 3)
+
+ndrs_nw_mean <- ndrs_rrs_mapped %>%
+  dplyr::inner_join(ndrs_case_weights, by = c("cause", "imd_quintile")) %>%
+  dplyr::group_by(cause) %>%
+  dplyr::summarise(nw_mean_before = sum(weight * RR_ndrs), .groups = "drop")
+message("Expected-case-weighted North West mean of RR_ndrs before normalising (1 = exact):")
+print(as.data.frame(ndrs_nw_mean), row.names = FALSE, digits = 4)
+
+ndrs_rrs_mapped <- ndrs_rrs_mapped %>%
+  dplyr::left_join(ndrs_nw_mean, by = "cause") %>%
+  dplyr::mutate(RR_ndrs = RR_ndrs / nw_mean_before) %>%
+  dplyr::select(cause, imd_quintile, RR_ndrs)
+
+ndrs_nw_check <- ndrs_rrs_mapped %>%
+  dplyr::inner_join(ndrs_case_weights, by = c("cause", "imd_quintile")) %>%
+  dplyr::group_by(cause) %>%
+  dplyr::summarise(nw_mean = sum(weight * RR_ndrs), .groups = "drop")
+stopifnot(all(abs(ndrs_nw_check$nw_mean - 1) < 1e-10))
 
 ## Plot for paper
 
@@ -1506,7 +1542,7 @@ p <- ggplot(d, aes(imd_quintile, RR_ndrs, group = cause)) +
   scale_colour_viridis_d(option = "C", end = .85) +
   labs(
    
-    subtitle = "NDRS North West, 2017–2019. Each quintile relative to the North West average (RR = 1, population-weighted). Labels give the quintile 1 : quintile 5 ratio.",
+    subtitle = "NDRS North West, 2017–2019. Each quintile relative to the North West average (RR = 1, weighted by expected cases). Labels give the quintile 1 : quintile 5 ratio.",
     x = "IMD quintile   (1 = most deprived)",
     y = "Incidence rate ratio",
  ) +
