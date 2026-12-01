@@ -62,6 +62,16 @@ source(here::here("data_prep/manchester/functions/gbd_process.R"))
 # Avoid scientific notation
 options("scipen"=100, "digits"=4)
 
+# ---- All-cause mortality: rebuild the smoothed rates, or reuse the saved file ----
+# TRUE : smooth the calibrated LSOA death rates (GAM on log rate, ages 20+) for
+#        Greater Manchester's LSOAs and save them to
+#        manchester/health/processed/manchester_lsoa21_mxrates_calibrated.csv
+#        (about 10 minutes).
+# FALSE: use that saved file as it is (the run says when it was saved).
+# Rebuild whenever the deaths, population, life table or the mortality steps
+# change.
+RUN_MORTALITY_SMOOTHING <- TRUE
+
 # ---- Output folder of the UBD project ---------------------------------------
 # Files that data_prep_mslt.R reads are ALSO written to UBD/data, so they
 # don't have to be copied by hand. Edit the path if the OneDrive folder
@@ -402,10 +412,10 @@ we might want to improve the calculation of ASDR.
 We calculated ASDRs for lsoas, msoas and lads. While we want the
 relative risks for each lsoa compared to England as a whole, some lsoa
 have small deaths numbers, in those cases we replaced by msoas or lads
-if msoas still had small numbers. We applied a rule that if less than 10
-deaths in an age group in an lsoa, then a msoa ASDRs should be used, and
-if more than 10 deaths but less than 20 in an MSOA, then use the LAD
-ASDRs.
+if msoas still had small numbers. We applied a rule that if an lsoa had 5
+or fewer deaths (per sex), the msoa ASDR is used, or the LAD ASDR if the
+msoa also had 20 or fewer deaths. An lsoa whose ASDR is more than 2.5
+times, or less than 1/2.5 of, its msoa's ASDR also takes the msoa ASDR.
 
 ### LSOAs. MSOAs and LADs ASDRs by sex
 
@@ -806,117 +816,114 @@ check_gm_total <- check_by_lad_gender_age %>%
 print(check_england_total)
 print(check_gm_total)
 
-# #---- Smoothing: GAM on log(rate_cal), preserves expected deaths over ages 20+ ---- ## Plots # below wont work as these is commented out, but expensive to run so only run if anything changes with input data.
-# #Takes ~3 hours
-# library(mgcv)
-# 
-# england_lsoa21_syoa_cal_pop <- england_lsoa21_syoa_cal %>%
-#   dplyr::left_join(pop21_syoa_agg, by = c("lsoa21cd", "gender", "age"))
-# 
-# england_lsoa21_syoa_smoothed <- england_lsoa21_syoa_cal_pop %>%
-#   dplyr::rename(sex = gender) %>%
-#   dplyr::arrange(lsoa21cd, sex, age) %>%
-#   dplyr::group_by(lsoa21cd, sex) %>%
-#   dplyr::group_modify(~{
-#     df <- .x
-# 
-#     # Default: pass calibrated rate through unchanged
-#     df$rate_smooth <- df$rate_cal
-# 
-#     # Fit only on non-zero finite ages 20+; predict for all finite ages 20+
-#     idx_fit  <- df$age >= 20 & is.finite(df$rate_cal) & df$rate_cal > 0
-#     idx_pred <- df$age >= 20 & is.finite(df$rate_cal)
-# 
-#     if (sum(idx_fit) >= 7) {
-#       fit <- mgcv::gam(
-#         log(rate_cal) ~ s(age, k = 10, bs = "ad"), # or try k=15
-#         data   = df[idx_fit, , drop = FALSE],
-#         method = "REML",
-#         select = TRUE
-#       )
-# 
-#       df$rate_smooth[idx_pred] <- exp(predict(fit,
-#                                               newdata = df[idx_pred, , drop = FALSE]))
-# 
-#       # Population-weighted rescale: preserve expected deaths over ages 20+
-#       sum_orig   <- sum(df$population[idx_pred] * df$rate_cal[idx_pred],   na.rm = TRUE)
-#       sum_smooth <- sum(df$population[idx_pred] * df$rate_smooth[idx_pred], na.rm = TRUE)
-#       sf <- if (is.finite(sum_smooth) && sum_smooth > 0) sum_orig / sum_smooth else 1
-# 
-#       df$rate_smooth[idx_pred] <- df$rate_smooth[idx_pred] * sf
-#     }
-# 
-#     df$rate1000 <- df$rate_smooth * 1000
-#     df
-#   }) %>%
-#   dplyr::ungroup()
-# 
-# # ---- GM-only calibrated, smoothed output ----
-# manchester_lsoa21_syoa_cal <- england_lsoa21_syoa_smoothed %>%
-#   dplyr::filter(LAD22NM %in% gm_lads)
-# 
-# # ---- Post-smoothing calibration check ----
-# rates_sm <- england_lsoa21_syoa_smoothed %>%
-#   dplyr::mutate(gender = sex, age = as.integer(age)) %>%
-#   dplyr::select(lsoa21cd, gender, age, rate_use = rate_smooth)
-# 
-# exp_by_lad_gender_ageband_sm <- pop21_syoa %>%
-#   dplyr::mutate(age_band = as.character(age_to_band(age))) %>%
-#   dplyr::left_join(
-#     rates_sm %>% dplyr::mutate(age_band = as.character(age_to_band(age))),
-#     by = c("lsoa21cd", "gender", "age", "age_band")
-#   ) %>%
-#   dplyr::mutate(exp_deaths_sm = population * dplyr::coalesce(rate_use, 0)) %>%
-#   dplyr::group_by(LAD22CD, gender, age_band) %>%
-#   dplyr::summarise(assigned_sm = sum(exp_deaths_sm, na.rm = TRUE), .groups = "drop")
-# 
-# check_by_lad_gender_age_sm <- obs_by_lad_age %>%
-#   dplyr::left_join(exp_by_lad_gender_ageband_sm, by = c("LAD22CD", "gender", "age_band")) %>%
-#   dplyr::mutate(
-#     assigned_sm = dplyr::coalesce(assigned_sm, 0),
-#     diff        = assigned_sm - observed,
-#     pct_diff    = dplyr::if_else(observed > 0, 100 * diff / observed, NA_real_)
-#   )
-# 
-# check_england_total_sm <- check_by_lad_gender_age_sm %>%
-#   dplyr::summarise(observed = sum(observed,   na.rm = TRUE),
-#                    assigned = sum(assigned_sm, na.rm = TRUE),
-#                    .groups = "drop") %>%
-#   dplyr::mutate(area     = "England (all LAD22)",
-#                 diff     = assigned - observed,
-#                 pct_diff = ifelse(observed > 0, 100 * diff / observed, NA_real_)) %>%
-#   dplyr::select(area, observed, assigned, diff, pct_diff)
-# 
-# check_gm_total_sm <- check_by_lad_gender_age_sm %>%
-#   dplyr::left_join(lad_names, by = "LAD22CD") %>%
-#   dplyr::filter(LAD22NM %in% gm_lads) %>%
-#   dplyr::summarise(observed = sum(observed,   na.rm = TRUE),
-#                    assigned = sum(assigned_sm, na.rm = TRUE),
-#                    .groups = "drop") %>%
-#   dplyr::mutate(area     = "Greater Manchester",
-#                 diff     = assigned - observed,
-#                 pct_diff = ifelse(observed > 0, 100 * diff / observed, NA_real_)) %>%
-#   dplyr::select(area, observed, assigned, diff, pct_diff)
-# 
-# print(check_england_total_sm)
-# print(check_gm_total_sm)
-# 
-# check_england_by_ageband_sm <- check_by_lad_gender_age_sm %>%
-#   dplyr::group_by(age_band) %>%
-#   dplyr::summarise(observed = sum(observed,   na.rm = TRUE),
-#                    assigned = sum(assigned_sm, na.rm = TRUE),
-#                    diff     = assigned - observed,
-#                    pct_diff = ifelse(observed > 0, 100 * diff / observed, NA_real_),
-#                    .groups  = "drop")
-# View(check_england_by_ageband_sm)
-# 
-# readr::write_csv(
-#   manchester_lsoa21_syoa_cal,
-#   here::here("manchester/health/processed/manchester_lsoa21_mxrates_calibrated.csv")
-# )
-# check_england_by_ageband_sm %>%
-#      arrange(desc(abs(pct_diff))) %>%
-#      print(n = Inf)
+# ---- Smoothing: GAM on log(rate_cal), preserves expected deaths over ages 20+ ----
+# Only Greater Manchester's LSOAs are smoothed. Each LSOA x sex curve is fitted
+# on its own, so their rates are the same as when every LSOA in England was
+# smoothed (and then filtered to GM), in about a twentieth of the time.
+# Controlled by RUN_MORTALITY_SMOOTHING in the setup chunk.
+MORTALITY_FILE <- here::here("manchester/health/processed/manchester_lsoa21_mxrates_calibrated.csv")
+
+if (RUN_MORTALITY_SMOOTHING) {
+  library(mgcv)
+
+  gm_lsoa21_syoa_cal_pop <- england_lsoa21_syoa_cal %>%
+    dplyr::filter(LAD22NM %in% gm_lads) %>%
+    dplyr::left_join(pop21_syoa_agg, by = c("lsoa21cd", "gender", "age"))
+  n_gm <- dplyr::n_distinct(gm_lsoa21_syoa_cal_pop$lsoa21cd)
+  if (n_gm != 1702) warning("Expected 1,702 Greater Manchester LSOA21s, found ", n_gm, call. = FALSE)
+
+  message("Smoothing death rates for ", dplyr::n_distinct(gm_lsoa21_syoa_cal_pop$lsoa21cd),
+          " Greater Manchester LSOAs x 2 sexes ...")
+  manchester_lsoa21_syoa_cal <- gm_lsoa21_syoa_cal_pop %>%
+    dplyr::rename(sex = gender) %>%
+    dplyr::arrange(lsoa21cd, sex, age) %>%
+    dplyr::group_by(lsoa21cd, sex) %>%
+    dplyr::group_modify(~{
+      df <- .x
+
+      # Default: pass calibrated rate through unchanged
+      df$rate_smooth <- df$rate_cal
+
+      # Fit only on non-zero finite ages 20+; predict for all finite ages 20+
+      idx_fit  <- df$age >= 20 & is.finite(df$rate_cal) & df$rate_cal > 0
+      idx_pred <- df$age >= 20 & is.finite(df$rate_cal)
+
+      if (sum(idx_fit) >= 7) {
+        fit <- mgcv::gam(
+          log(rate_cal) ~ s(age, k = 10, bs = "ad"), # or try k=15
+          data   = df[idx_fit, , drop = FALSE],
+          method = "REML",
+          select = TRUE
+        )
+
+        df$rate_smooth[idx_pred] <- exp(predict(fit,
+                                                newdata = df[idx_pred, , drop = FALSE]))
+
+        # Population-weighted rescale: preserve expected deaths over ages 20+
+        sum_orig   <- sum(df$population[idx_pred] * df$rate_cal[idx_pred],   na.rm = TRUE)
+        sum_smooth <- sum(df$population[idx_pred] * df$rate_smooth[idx_pred], na.rm = TRUE)
+        sf <- if (is.finite(sum_smooth) && sum_smooth > 0) sum_orig / sum_smooth else 1
+
+        df$rate_smooth[idx_pred] <- df$rate_smooth[idx_pred] * sf
+      }
+
+      df$rate1000 <- df$rate_smooth * 1000
+      df
+    }) %>%
+    dplyr::ungroup()
+
+  # ---- Post-smoothing calibration check (Greater Manchester) ----
+  rates_sm <- manchester_lsoa21_syoa_cal %>%
+    dplyr::mutate(gender = sex, age = as.integer(age)) %>%
+    dplyr::select(lsoa21cd, gender, age, rate_use = rate_smooth)
+
+  exp_by_lad_gender_ageband_sm <- pop21_syoa %>%
+    dplyr::filter(lsoa21cd %in% rates_sm$lsoa21cd) %>%
+    dplyr::mutate(age_band = as.character(age_to_band(age))) %>%
+    dplyr::left_join(
+      rates_sm %>% dplyr::mutate(age_band = as.character(age_to_band(age))),
+      by = c("lsoa21cd", "gender", "age", "age_band")
+    ) %>%
+    dplyr::mutate(exp_deaths_sm = population * dplyr::coalesce(rate_use, 0)) %>%
+    dplyr::group_by(LAD22CD, gender, age_band) %>%
+    dplyr::summarise(assigned_sm = sum(exp_deaths_sm, na.rm = TRUE), .groups = "drop")
+
+  check_by_lad_gender_age_sm <- obs_by_lad_age %>%
+    dplyr::inner_join(exp_by_lad_gender_ageband_sm, by = c("LAD22CD", "gender", "age_band")) %>%
+    dplyr::mutate(
+      diff     = assigned_sm - observed,
+      pct_diff = dplyr::if_else(observed > 0, 100 * diff / observed, NA_real_)
+    )
+
+  check_gm_total_sm <- check_by_lad_gender_age_sm %>%
+    dplyr::summarise(observed = sum(observed,    na.rm = TRUE),
+                     assigned = sum(assigned_sm, na.rm = TRUE),
+                     .groups = "drop") %>%
+    dplyr::mutate(area     = "Greater Manchester",
+                  diff     = assigned - observed,
+                  pct_diff = ifelse(observed > 0, 100 * diff / observed, NA_real_)) %>%
+    dplyr::select(area, observed, assigned, diff, pct_diff)
+  print(check_gm_total_sm)
+
+  check_gm_by_ageband_sm <- check_by_lad_gender_age_sm %>%
+    dplyr::group_by(age_band) %>%
+    dplyr::summarise(observed = sum(observed,    na.rm = TRUE),
+                     assigned = sum(assigned_sm, na.rm = TRUE),
+                     diff     = assigned - observed,
+                     pct_diff = ifelse(observed > 0, 100 * diff / observed, NA_real_),
+                     .groups  = "drop")
+  check_gm_by_ageband_sm %>% arrange(desc(abs(pct_diff))) %>% print(n = Inf)
+
+  readr::write_csv(manchester_lsoa21_syoa_cal, MORTALITY_FILE)
+  message("Saved smoothed death rates: ", MORTALITY_FILE)
+} else {
+  if (!file.exists(MORTALITY_FILE))
+    stop("No saved death rates (", MORTALITY_FILE, "). Set RUN_MORTALITY_SMOOTHING <- TRUE ",
+         "in the setup chunk to build them.")
+  message("Using the saved death rates in ", MORTALITY_FILE, ", saved ",
+          format(file.mtime(MORTALITY_FILE), "%d %B %Y"),
+          ". Set RUN_MORTALITY_SMOOTHING <- TRUE in the setup chunk to rebuild them.")
+}
 
 # ---- Decile x sex deprivation multiplier for data_prep_mslt.R -------------
 ### this is for accompaying health paper
