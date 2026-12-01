@@ -7,10 +7,10 @@ Health data preparation, an individual-level health microsimulation, and the pro
 | Folder | What it holds |
 |---|---|
 | `config/` | `paths.R`: where the shared drive is (default X:, changeable per user). `run_config.R`: which Java model run the scripts work on (`RUN_NAME`) |
-| `data_prep/manchester/` | Disease rates and prevalence for Greater Manchester: `health_data_Manchester.Rmd`, then `run_pifs.R`, `transitions_calibration.R` and `assign_prevalence.R`; helpers in `functions/` |
-| `data_prep/melbourne/` | The same for Melbourne (`health_data_Melbourne.Rmd`, `assign_prevalence_Melbourne.R`), from Australian sources |
+| `data_prep/manchester/` | Disease rates and prevalence for Greater Manchester: `health_data_Manchester.Rmd`, then `run_pifs.R`, `transitions_calibration.R` and `assign_prevalence.R`; `run_pif_calc.R` (PIFs for several scenarios), `summarise_transitions_versions.R`; helpers in `functions/`, checks in `checks/` |
+| `data_prep/melbourne/` | The same for Melbourne (`health_data_Melbourne.Rmd`, `assign_prevalence_Melbourne.R`, `run_pif_calc_Melbourne.R`, `transitions_calibration_Melbourne.R`), from Australian sources |
 | `engine/` | The microsimulation (`microsim_engine.R`), its run script (`run_microsim.R`) and checks (`tests/`) |
-| `erf/` | Exposure-response functions for PM2.5, NO2, NDVI and noise (used by the Java model) |
+| `erf/` | Exposure-response functions for PM2.5, NO2, NDVI and noise (used by the Java model): `dose_response_functions_exposures.R` builds the RR-by-dose tables; `pa_rr_functions.R` gives physical activity RRs from `drpa` |
 | `outputs/` | Processing of the Java model outputs (`data_prep_shiny.R`, `process_all_data.R`, `process_exp.R`, `process_trips.R`) and the app (`app/`: travel, exposures, health and maps; `run_app.R` starts it). `prep_data_spatial/` builds the data for the Maps tab |
 | `archive/` | Earlier versions and one-off analyses, kept for reference |
 
