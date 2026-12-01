@@ -18,7 +18,7 @@
 # 2026-05 FIX: section 4 (incidence) was joining on LAD22CD, but
 # incidence location_code is reported at LSOA11 ("E01...").
 # That made every LSOA21CD = NA after the 2021 match. Now joined
-# on LSOA11CD via l11_21 with the same equal-split apportionment
+# on LSOA11CD via l11_21 with population-weighted apportionment
 # as mortality, and scoped to the GM universe for consistency.
 # ============================================================
 
@@ -38,6 +38,9 @@ PATHS <- list(
   lsoa_map       = here("manchester/health/original/ons/lsoa_2011_to_lsoa_2021.csv"),
   trans_raw      = "manchester/health/processed/health_transitions_manchester_raw.csv",
   zones          = here("manchester/synPop/sp_2021/zoneSystem.csv"),
+  # ONS mid-2018 population by LSOA11 (written by health_data_Manchester.Rmd):
+  # weights for averaging LSOA11 rates into merged LSOA21s, as for mortality
+  pop_lsoa11     = here("manchester/health/processed/gm_pop_2018_lsoa11_syoa.csv"),
   out_plots_base = "images/manchester"
 )
 
@@ -339,14 +342,41 @@ mortality <- tidyr::crossing(
 #     FIX: incidence is reported at LSOA11 (location_code is
 #     "E01..."), NOT at LAD. The old join on LAD22CD matched
 #     nothing and left every LSOA21CD = NA after the 2021 match.
-#     Join on LSOA11CD via l11_21 instead, and use the same
-#     equal-split apportionment as mortality -- rate is a RATE,
-#     so it is averaged across the LSOA11s that compose an
-#     LSOA21 (w = 1/n() by LSOA21), never summed.
+#     Join on LSOA11CD via l11_21 instead -- rate is a RATE, so it
+#     is averaged across the LSOA11s that compose an LSOA21, never
+#     summed. The average is POPULATION-weighted (each LSOA11's
+#     population in the zone file), as health_data_Manchester.Rmd
+#     does for mortality: it only matters for the LSOA21s formed by
+#     merging LSOA11s (3 in GM); splits and unchanged areas have one
+#     parent. The weights come from ONS mid-2018 population by LSOA11
+#     (PATHS$pop_lsoa11), not the zone file: zoneSystem.csv is built
+#     on 2021 OAs, so for a merged LSOA21 only one of its LSOA11
+#     parents appears in it. Falls back to equal weights if a parent
+#     has no population.
 #     The semi_join scopes incidence to the GM universe so it
 #     matches mortality and the GM-only IMD lookup downstream;
 #     drop that line if you want national incidence.
 # ============================================================
+# Population of each LSOA11 (ONS mid-2018), and population weights of the
+# LSOA11 parents of each LSOA21
+if (!file.exists(PATHS$pop_lsoa11))
+  stop(PATHS$pop_lsoa11, " not found: run health_data_Manchester.Rmd, which writes it.")
+lsoa11_pop <- read_csv(PATHS$pop_lsoa11, show_col_types = FALSE) %>%
+  dplyr::group_by(LSOA11CD = as.character(lsoa_code)) %>%
+  dplyr::summarise(pop11 = sum(population, na.rm = TRUE), .groups = "drop")
+
+l11_21_pw <- l11_21 %>%
+  dplyr::left_join(lsoa11_pop, by = "LSOA11CD") %>%
+  dplyr::group_by(LSOA21CD) %>%
+  dplyr::mutate(w = if (all(!is.na(pop11)) && sum(pop11) > 0) pop11 / sum(pop11) else 1 / dplyr::n()) %>%
+  dplyr::ungroup() %>%
+  dplyr::select(-pop11)
+stopifnot(all(abs(tapply(l11_21_pw$w, l11_21_pw$LSOA21CD, sum) - 1) < 1e-12))
+merged_w <- l11_21_pw %>% dplyr::semi_join(lsoa21_universe, by = "LSOA21CD") %>%
+  dplyr::group_by(LSOA21CD) %>% dplyr::filter(dplyr::n() > 1) %>% dplyr::ungroup()
+message("Merged GM LSOA21s, population weights of their LSOA11 parents:")
+print(as.data.frame(merged_w %>% dplyr::select(LSOA21CD, LSOA11CD, w)), row.names = FALSE, digits = 3)
+
 incidence <- transition_raw %>%
   filter(measure == "incidence") %>%
   mutate(
@@ -354,7 +384,7 @@ incidence <- transition_raw %>%
     location_code = as.character(location_code),
     rate_raw      = as.numeric(rate)
   ) %>%
-  inner_join(l11_21, by = c("location_code" = "LSOA11CD")) %>%
+  inner_join(l11_21_pw, by = c("location_code" = "LSOA11CD")) %>%
   semi_join(lsoa21_universe, by = "LSOA21CD") %>%   # GM only (drop for national)
   mutate(rate_w = rate_raw * w) %>%
   group_by(LSOA21CD, LAD22NM, sex, age, cause) %>%
