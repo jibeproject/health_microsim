@@ -28,8 +28,28 @@ source(here("config/paths.R"))           # JIBE_ROOT, MANCHESTER_ROOT, LOCAL_DAT
 RUN_NAME <- "261126_normalisation"   # folder under scenOutput/ of the Java run
 
 RUN_DIR <- file.path(MANCHESTER_ROOT, "scenOutput", RUN_NAME)
-RR_ROOT <- file.path(RUN_DIR, "RR")
-rr_file <- function(scen) file.path(RR_ROOT, scen, "pp_rr_2021.csv")   # Java person-level RRs
+RR_ROOT <- file.path(RUN_DIR, "RRs")    # one folder per scenario, with pp_rr_2021.parquet/.csv
+REF_SCENARIO <- "base"                  # folder of the reference scenario under RRs/
+
+# Java person-level RRs of a scenario: the .parquet if it is there (much faster
+# to read), otherwise the .csv
+rr_file <- function(scen) {
+  pq <- file.path(RR_ROOT, scen, "pp_rr_2021.parquet")
+  ifelse(file.exists(pq), pq, file.path(RR_ROOT, scen, "pp_rr_2021.csv"))
+}
+
+# Read a pp_rr file, .parquet or .csv, optionally only some columns
+read_pp_rr <- function(path, cols = NULL) {
+  if (!file.exists(path)) stop("No RR file: ", path, call. = FALSE)
+  if (grepl("\\.parquet$", path)) {
+    if (!requireNamespace("arrow", quietly = TRUE)) stop("The arrow package is needed to read ", path, call. = FALSE)
+    x <- if (is.null(cols)) arrow::read_parquet(path) else arrow::read_parquet(path, col_select = dplyr::all_of(cols))
+    tibble::as_tibble(x)
+  } else {
+    if (is.null(cols)) readr::read_csv(path, show_col_types = FALSE)
+    else readr::read_csv(path, col_select = dplyr::all_of(cols), show_col_types = FALSE)
+  }
+}
 
 HEALTH_PROCESSED <- here("manchester/health/processed")
 PIFS_FILE  <- file.path(HEALTH_PROCESSED, paste0("pifs_reference_", RUN_NAME, ".csv"))                 # run_pifs.R
