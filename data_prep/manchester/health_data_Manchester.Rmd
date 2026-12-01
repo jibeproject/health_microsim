@@ -1627,6 +1627,50 @@ gm_lsoas <- england_lsoa_deaths %>%
   ) %>%
   left_join(lsoa_quintile, by = "lsoa_code")
 
+# ---- Normalise RR_nw per disease, measure and sex, by expected cases ----
+# RR_nw averages exactly 1 over the North West's all-age population, but the
+# diseases it scales (those without an NDRS gradient: stroke, CHD, dementia,
+# diabetes, COPD, Parkinson's, depression, endometrial cancer) occur mostly at
+# older ages, where the population is less deprived: over the North West aged
+# 65+ it averages about 0.93-0.95, so those diseases came out 5-7% below the GBD
+# North West level. As for the NDRS cancers, it is divided by its mean weighted
+# by each LSOA's expected cases of that disease (ONS mid-2018 North West
+# population by LSOA x 5-year band x sex, times the GBD North West rate for that
+# measure), so each disease keeps the North West's expected cases exactly. The
+# pattern across LSOAs is unchanged.
+nw_pop_lsoa_age <- population_england %>%
+  dplyr::filter(lsoa_code %in% nw_lsoa11) %>%
+  dplyr::mutate(from_age = as.integer(sub(" .*", "", sub("^over ", "", age))),   # "05 to 09" -> 5, "over 85" -> 85
+                sex      = dplyr::if_else(gender == "Males", "Male", "Female")) %>%
+  dplyr::inner_join(england_lsoa_deaths %>%
+                      dplyr::transmute(lsoa_code,
+                                       sex = dplyr::if_else(gender == "Males", "Male", "Female"),
+                                       RR_nw),
+                    by = c("lsoa_code", "sex")) %>%
+  dplyr::filter(!is.na(RR_nw)) %>%
+  dplyr::group_by(sex, from_age) %>%
+  # population_rr first: summarise() evaluates in order, so a later line
+  # would see `population` already replaced by its total
+  dplyr::summarise(population_rr = sum(population * RR_nw, na.rm = TRUE),
+                   population    = sum(population, na.rm = TRUE),
+                   .groups = "drop")
+
+rr_nw_norm <- gbdp %>%
+  dplyr::select(measure, cause, sex, from_age, rate_1) %>%   # cause names as in gbdpyr_interp (both from gbdp)
+  dplyr::inner_join(nw_pop_lsoa_age, by = c("sex", "from_age")) %>%
+  dplyr::group_by(measure, cause, sex) %>%
+  dplyr::summarise(expected    = sum(population * rate_1, na.rm = TRUE),
+                   expected_rr = sum(population_rr * rate_1, na.rm = TRUE),
+                   .groups = "drop") %>%
+  dplyr::mutate(rr_nw_mean = dplyr::if_else(expected > 0, expected_rr / expected, 1)) %>%
+  dplyr::select(measure, cause, sex, rr_nw_mean)
+
+message("RR_nw mean weighted by expected cases, before normalising (1 = no shift):")
+print(as.data.frame(rr_nw_norm %>%
+                      dplyr::filter(!cause %in% unique(ndrs_rrs_mapped$cause)) %>%
+                      tidyr::pivot_wider(names_from = sex, values_from = rr_nw_mean)),
+      row.names = FALSE, digits = 3)
+
 # Cross-join LSOAs × disease rates, attach NDRS RR if available, fall back
 # to mortality RR otherwise. Both rate_1 and val_interpolated get scaled.
 #
@@ -1673,8 +1717,10 @@ manchester_diseases_lsoa <- gbdpyr_interp %>%
   select(measure, year, ageyr, sex, cause, rate_1, val_interpolated) %>%
   inner_join(gm_lsoas, by = "sex", relationship = "many-to-many") %>%
    left_join(ndrs_rrs_mapped, by = c("cause", "imd_quintile")) %>%
+  left_join(rr_nw_norm, by = c("measure", "cause", "sex")) %>%
   mutate(
-    RR_used   = coalesce(RR_ndrs, RR_mortality),
+    # mortality fallback normalised by expected cases (rr_nw_mean, above)
+    RR_used   = coalesce(RR_ndrs, RR_mortality / coalesce(rr_nw_mean, 1)),
     RR_source = if_else(!is.na(RR_ndrs), "NDRS_quintile", "mortality"),
     .is_prev  = measure == "Prevalence",
     rate_1           = if_else(.is_prev,
@@ -1687,6 +1733,12 @@ manchester_diseases_lsoa <- gbdpyr_interp %>%
   select(measure, year, ageyr, sex, cause,
          lsoa_code, LAD11CD, LAD11NM, imd_quintile,
          rate_1, val_interpolated, RR_used, RR_source)
+
+# ---- Check: every disease scaled by RR_nw found its normalisation factor ----
+n_no_norm <- sum(manchester_diseases_lsoa$RR_source == "mortality" &
+                 !manchester_diseases_lsoa$cause %in% rr_nw_norm$cause)
+if (n_no_norm > 0) warning(n_no_norm, " rows scaled by RR_nw had no expected-case normalisation ",
+                           "(cause names differ between gbdp and gbdpyr_interp?)", call. = FALSE)
 
 # ---- Check: prevalence is now bounded, incidence is unchanged in form ----
 n_over_1 <- sum(manchester_diseases_lsoa$measure == "Prevalence" &
