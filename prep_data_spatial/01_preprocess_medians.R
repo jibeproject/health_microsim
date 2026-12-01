@@ -11,7 +11,7 @@
 # aggregated from OA-level percentiles), by joining zone(oaID) -> lsoa21cd
 # inside DuckDB before the quantile step.
 #
-# Produces:  data/exposure_medians_by_lsoa.rds  (used by the app)
+# Produces:  app_spatial/exposure_medians_by_lsoa.rds  (used by the app)
 # NOTE: summaries are computed on ALL AGES (no age filter), matching
 #       scripts/process_exp.R which generated the reference export CSV.
 # =============================================================================
@@ -21,15 +21,8 @@ to_install <- pkgs[!pkgs %in% rownames(installed.packages())]
 if (length(to_install)) install.packages(to_install)
 invisible(lapply(pkgs, library, character.only = TRUE))
 
-data_dir  <- "prep_data_spatial/data"
-zone_path <- "prep_data_spatial/data/zoneSystem.csv"
-
-scenarios <- c(
-  base       = "prep_data_spatial/data/pp_exposure_2021_base_041026.csv",
-  goDutch    = "prep_data_spatial/data/pp_exposure_2021_goDutch_041026.csv",
-  green      = "prep_data_spatial/data/pp_exposure_2021_green_041026.csv",
-  safeStreet = "prep_data_spatial/data/pp_exposure_2021_safeStreet_041026.csv"
-)
+source("prep_data_spatial/00_paths.R")   # zone_path, scenarios, pp/hh/dd paths
+check_inputs(c(zone_path, scenarios))
 
 pctile_metrics <- c(
   "exposure_normalised_pm25",
@@ -41,9 +34,18 @@ pctile_metrics <- c(
 mean_metrics <- c("exposure_noise_HA", "exposure_noise_HSD")
 mmets_sql <- "(mmetHr_walk + mmetHr_cycle + mmetHr_otherSport)"
 
-con <- dbConnect(duckdb::duckdb())
-on.exit(dbDisconnect(con, shutdown = TRUE), add = TRUE)
-dbExecute(con, "PRAGMA temp_directory='duckdb_tmp';")
+# Spill-to-disk dir for large sorts/quantiles. Absolute path outside OneDrive
+# (tempdir()), created up front and set at connect time, so DuckDB never has to
+# create or switch it mid-session.
+duckdb_tmp <- file.path(tempdir(), "duckdb_tmp")
+dir.create(duckdb_tmp, showWarnings = FALSE, recursive = TRUE)
+
+# NOTE: no on.exit() here. When the script is run with source(), a top-level
+# on.exit() fires as soon as that line finishes, which shut the database down
+# before the first query. We disconnect explicitly at the end instead.
+con <- dbConnect(duckdb::duckdb(
+  config = list(temp_directory = normalizePath(duckdb_tmp, winslash = "/"))
+))
 
 # Register the zone -> LSOA lookup as a DuckDB table so we can join per person.
 zones_lkp <- readr::read_csv(zone_path, show_col_types = FALSE) |>
@@ -68,7 +70,7 @@ mean_exprs <- vapply(mean_metrics, function(m)
 agg_sql <- paste(c(pctile_exprs, mean_exprs), collapse = ",\n  ")
 
 summarise_one <- function(label, csv_file) {
-  path <- csv_file   # scenarios already hold full paths under prep_data_spatial/data
+  path <- csv_file   # full path, set in 00_paths.R
   if (!file.exists(path)) {
     warning("Missing file for '", label, "': ", path, " — skipped.")
     return(NULL)
@@ -109,3 +111,5 @@ message("Done. Saved app_spatial/exposure_medians_by_lsoa.rds")
 message("Rows (LSOA x scenario): ", nrow(summ))
 message("Percentile metrics: ", paste(pctile_metrics, collapse = ", "))
 message("Mean-only metrics:  ", paste(mean_metrics, collapse = ", "))
+
+dbDisconnect(con, shutdown = TRUE)

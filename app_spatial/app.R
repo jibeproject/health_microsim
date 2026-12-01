@@ -7,10 +7,18 @@
 # Hover popup also shows the LSOA's population profile:
 #   mean/min/max age, gender split (1=male, 2=female), IMD decile.
 #
-# Requires (run first, once):
-#   01_preprocess_medians.R -> data/exposure_medians_by_lsoa.rds
-#   01b_demographics.R      -> data/lsoa_profile.rds
-#   02_get_boundaries.R     -> data/gm_lsoa_boundaries.rds
+# Requires (run first, in order, from the project root; all write to app_spatial/):
+#   prep_data_spatial/01_preprocess_medians.R -> exposure_medians_by_lsoa.rds
+#   prep_data_spatial/01b_demographics.R      -> lsoa_profile.rds, lad_profile.rds
+#   prep_data_spatial/01c_lad_imd_metric.R    -> lad_imd_metric.rds
+#   prep_data_spatial/01d_lad_metrics.R       -> lad_metrics_by_scenario.rds,
+#                                                gm_metrics_by_scenario.rds,
+#                                                gm_metrics_by_gender.rds,
+#                                                lad_metrics_by_gender.rds
+#   prep_data_spatial/01e_home_exposure.R     -> home_exposure_by_lsoa.rds,
+#                                                home_exposure_by_lad.rds (optional)
+#   prep_data_spatial/02_get_boundaries.R     -> gm_lsoa_boundaries.rds,
+#                                                gm_lad_boundaries.rds
 # =============================================================================
 
 library(shiny)
@@ -57,6 +65,14 @@ lad_metrics_long <- lad_metrics                   # ladcd, ladnm, n_people, scen
 gm_metrics_long  <- readRDS("gm_metrics_by_scenario.rds")$long  # GM-wide pooled, all individuals
 gm_gender_long   <- readRDS("gm_metrics_by_gender.rds")$long     # GM-wide by gender
 lad_gender_long  <- readRDS("lad_metrics_by_gender.rds")$long    # LAD by gender
+
+# Home-based exposures (reference scenario only), for comparison with the total
+# exposures above. Optional: the home views only appear if 01e has been run.
+has_home <- file.exists("home_exposure_by_lsoa.rds") &&
+            file.exists("home_exposure_by_lad.rds")
+home_lsoa_long <- if (has_home) readRDS("home_exposure_by_lsoa.rds")  # lsoa21cd, metric, stat, value
+home_lad_long  <- if (has_home) readRDS("home_exposure_by_lad.rds")   # ladcd, ladnm, metric, stat, value
+home_metrics   <- if (has_home) unique(home_lsoa_long$metric) else character(0)
 
 # point-on-surface for placing LAD name labels (inside each polygon)
 lad_centroids <- suppressWarnings(
@@ -153,6 +169,13 @@ prof_fmt <- prof |>
   ) |>
   select(lsoa21cd, profile_html, imd10, imd_quintile)
 
+# map view options; the two home-based views need 01e_home_exposure.R outputs
+view_choices <- c("Absolute (base)"  = "absolute",
+                  "% change vs base" = "pctchange")
+if (has_home) view_choices <- c(view_choices,
+  "Home-based (reference)"                = "home",
+  "% difference: total vs home-based (reference)" = "vshome")
+
 # ---- UI ---------------------------------------------------------------------
 ui <- fluidPage(
   titlePanel("Exposure + population profile per LSOA - Greater Manchester"),
@@ -168,10 +191,7 @@ ui <- fluidPage(
                   selected = "p50"),
       uiOutput("stat_note"),
       hr(),
-      radioButtons("view", "Map shows",
-                   c("Absolute (base)"   = "absolute",
-                     "% change vs base"  = "pctchange"),
-                   selected = "absolute"),
+      radioButtons("view", "Map shows", view_choices, selected = "absolute"),
       conditionalPanel(
         "input.view == 'pctchange'",
         selectInput("cmp_scenario", "Scenario (vs base)",
@@ -241,9 +261,11 @@ server <- function(input, output, session) {
                         selected = "p50")
     }
   })
-  output$stat_note <- renderUI(
+  output$stat_note <- renderUI(tagList(
     if (input$metric %in% mean_only_metrics)
-      tags$em("This metric is summarised as the mean only."))
+      tags$em("This metric is summarised as the mean only."),
+    if (input$view %in% c("home", "vshome") && !input$metric %in% home_metrics)
+      tags$p(tags$em("No home-based values for this metric."))))
   
   stat_used <- reactive(resolve_stat(input$metric, input$pctile))
   
@@ -259,8 +281,22 @@ server <- function(input, output, session) {
       left_join(wide_scn, by = "lsoa21cd") |>
       left_join(prof_fmt, by = "lsoa21cd")
     
+    # home-based value (reference only) for the same metric + stat
+    dat$home <- NA_real_
+    if (has_home) {
+      hv <- home_lsoa_long |> filter(metric == input$metric, stat == st)
+      dat$home <- hv$value[match(dat$lsoa21cd, hv$lsoa21cd)]
+    }
+    
     # colour value depends on view mode
-    if (input$view == "pctchange") {
+    if (input$view == "home") {
+      dat$colour_value <- dat$home
+    } else if (input$view == "vshome") {
+      # % by which total (base) exposure differs from home-based exposure
+      base_v <- dat[[base_name]]
+      dat$colour_value <- ifelse(is.na(dat$home) | dat$home == 0,
+                                 NA_real_, 100 * (base_v - dat$home) / dat$home)
+    } else if (input$view == "pctchange") {
       scn <- input$cmp_scenario
       base_v <- dat[[base_name]]
       scn_v  <- dat[[scn]]
@@ -294,7 +330,8 @@ server <- function(input, output, session) {
     }
     
     # ---- palette: viridis for absolute, diverging centred on 0 for % change
-    if (input$view == "pctchange") {
+    diverging <- input$view %in% c("pctchange", "vshome")
+    if (diverging) {
       # data-driven symmetric cap: use the 98th percentile of |value| so the
       # colours fill the real range (PM2.5 changes ~3%, mMETs can be ~80%),
       # with a small floor so near-zero data still shows some colour.
@@ -305,13 +342,18 @@ server <- function(input, output, session) {
       pal <- colorNumeric(rev(RColorBrewer::brewer.pal(11, "RdBu")),
                           domain = c(-cap, cap), na.color = "#dddddd")
       legend_title <- paste0(metric_labels[[input$metric]],
-                             "<br/><small>% change: ", input$cmp_scenario,
-                             " vs base (", stat_labels[[st]], "), &plusmn;",
+                             "<br/><small>",
+                             if (input$view == "vshome")
+                               "% difference: total vs home-based (reference, "
+                             else paste0("% change: ", input$cmp_scenario, " vs base ("),
+                             stat_labels[[st]], "), &plusmn;",
                              formatC(cap, digits = 1, format = "f"), "%</small>")
     } else {
       pal <- colorNumeric("viridis", v, na.color = "#dddddd")
       legend_title <- paste0(metric_labels[[input$metric]],
-                             "<br/><small>", stat_labels[[st]], " - base</small>")
+                             "<br/><small>", stat_labels[[st]],
+                             if (input$view == "home") " - home-based (reference)"
+                             else " - base", "</small>")
     }
     
     fmt <- function(x) formatC(x, digits = 3, format = "g")
@@ -322,7 +364,13 @@ server <- function(input, output, session) {
       paste(vapply(scn_order, function(s)
         sprintf("%s: %s", s, fmt(dat[[s]][i])), character(1)),
         collapse = "<br/>"), character(1))
-    if (input$view == "pctchange") {
+    if (has_home)
+      scn_lines <- paste0(scn_lines, "<br/>home-based (ref): ", fmt(dat$home))
+    if (input$view == "vshome") {
+      head_line <- sprintf("<b>%s</b><br/>%s (%s)<br/><i>total vs home-based: %s%%</i><br/>",
+                           dat$lsoa21cd, metric_labels[[input$metric]], stat_labels[[st]],
+                           ifelse(is.na(v), "-", formatC(v, digits = 1, format = "f")))
+    } else if (input$view == "pctchange") {
       head_line <- sprintf("<b>%s</b><br/>%s (%s)<br/><i>%s vs base: %s%%</i><br/>",
                            dat$lsoa21cd, metric_labels[[input$metric]], stat_labels[[st]],
                            input$cmp_scenario,
@@ -333,7 +381,7 @@ server <- function(input, output, session) {
     }
     labels <- paste0(head_line, scn_lines, dat$profile_html) |> lapply(htmltools::HTML)
     
-    fill_cols <- if (input$view == "pctchange") pal(v_clamped) else pal(v)
+    fill_cols <- if (diverging) pal(v_clamped) else pal(v)
     fill_op   <- rep(0.8, nrow(dat))
     # IMD quintile filter: dim + grey LSOAs not in the selected quintile
     if (input$imd_filter != "all") {
@@ -377,7 +425,7 @@ server <- function(input, output, session) {
                        group = "LAD boundaries") |>
       addPolylines(data = gm_outline, color = "#1a1a1a", weight = 5, opacity = 1,
                    group = "LAD boundaries") |>
-      addLegend(pal = pal, values = if (input$view == "pctchange") c(-cap, cap) else v,
+      addLegend(pal = pal, values = if (diverging) c(-cap, cap) else v,
                 opacity = 0.9, title = HTML(legend_title), position = "bottomright") |>
       addLayersControl(
         overlayGroups = "LAD boundaries",
@@ -452,6 +500,18 @@ server <- function(input, output, session) {
         sprintf("%s: %s%s", s, formatC(vv, digits = 3, format = "g"),
                 if (s == base_name) "" else pc)
       }, character(1))
+      # home-based (reference only), with how far total base exposure is from it
+      if (has_home) {
+        hv <- home_lad_long$value[home_lad_long$ladcd == ladcode &
+                                  home_lad_long$metric == input$metric &
+                                  home_lad_long$stat == st]
+        if (length(hv) == 1 && !is.na(hv)) {
+          pc <- if (length(bval) && !is.na(bval) && hv != 0)
+            sprintf(" (base is %+.1f%% vs home)", 100 * (bval - hv) / hv) else ""
+          rows <- c(rows, sprintf("<i>home-based (ref): %s%s</i>",
+                                  formatC(hv, digits = 3, format = "g"), pc))
+        }
+      }
       metric_html <- paste0(
         "<hr style='margin:4px 0'/><b>", metric_labels[[input$metric]],
         " (", stat_labels[[st]], ", all individuals)</b><br/>",

@@ -53,7 +53,7 @@ library(rjson)
 library(ggforce)
 library(here) # to get files from the current working directory
 
-# set root directory one level up from currentdirectory
+# set root directory one level up from current directory
 knitr::opts_knit$set(root.dir = dirname(getwd()))
 
 # functions
@@ -170,7 +170,7 @@ In Jibe we aim to represent inequalities in health, thus, we include
 inequalities in our estimates of health to the extend of this being
 possible using publicly available data. We need data by age and sex at
 the minimum, and additional data representing inequalities will be used
-as much as possible. The initial datais then by age and sex with
+as much as possible. The initial data is then by age and sex with
 additional data sources used to further disaggregate, for example, by
 area, level of socioeconomic deprivation and education. Data to
 dissagregate is available in different formats, for example, a relative
@@ -255,7 +255,7 @@ gbd <- bind_rows(
   read.csv(here("melbourne/preprocessing/health/original/GBD/gbd_incidence_2018_2019.csv")),
   read.csv(here("melbourne/preprocessing/health/original/GBD/gbd_incidence_2020_2021.csv")),
   read.csv(here("melbourne/preprocessing/health/original/GBD/gbd_prevalence_2018_2019.csv")),
-  read.csv(here("melbourne/preprocessing/health/original/GBD/gbd_prevalence_2020_2021.csv")))
+  read.csv(here("melbourne/preprocessing/health/original/GBD/gbd_prevalence_2020_2021.csv")), read.csv(here("melbourne/preprocessing/health/original/GBD/parkinson_2018.csv")), read.csv(here("melbourne/preprocessing/health/original/GBD/parkinson_2020.csv")))
 
 # Filter data to needed variables and remove strings from GBD age variable and create from_age and to_age needed for interpolation. 
 
@@ -303,6 +303,69 @@ gbdpyr_interp <- group_modify(gbdp_grp, disagg_smooth_spline) %>%
 #Join with original data where rates are the same within groups to validate interpolated data
 gbdpyr_interp <- gbdpyr_interp %>%
   left_join(gbdpyrd5, by = c("measure", "year", "ageyr", "sex", "cause"))
+
+# ---------------------------------------------------------------------------
+# MEAN-PRESERVING RESCALE OF val_interpolated
+#
+# disagg_smooth_spline() produces a smooth single-year curve but does NOT
+# conserve the 5-year band means it was fitted to. rate_1 is the step
+# function, constant within a band, so its within-band mean IS the source
+# GBD value by construction. Rescaling each band by
+# mean(rate_1) / mean(val_interpolated) restores the band mean while
+# keeping the smooth single-year shape.
+#
+# Measured on this pipeline before the fix (absolute error per 100,000):
+#   IHD prevalence, 95+          ratio 0.88 / 0.93   -3111 / -2464
+#   Dementia prevalence, 95+     ratio 0.91 / 0.94   -2117 / -1801
+#   IHD incidence, 95+           ratio 0.80 / 0.84   -1511 / -1254
+#   Diabetes prevalence, 95+     ratio 1.10 / 1.12   +1126 / +1033
+#   Breast cancer prev 85-89/90-94  0.92 then 1.09   (spline oscillation)
+# Ages roughly 30-85 were already unbiased and are unchanged by the rescale
+# (their multiplier is 1). At ages 10-24 the ratios looked enormous only
+# because the GBD source value is 0 there; the largest absolute error in
+# that range was 0.83 per 100,000. Those bands have mu_step == 0, so the
+# multiplier is 0 and they are set back to exactly zero, matching GBD.
+#
+# Verified before enabling: no negative fitted values anywhere, and no band
+# with a positive source value whose fitted mean is <= 0.
+# ---------------------------------------------------------------------------
+gbdpyr_interp <- gbdpyr_interp %>%
+  group_by(measure, year, sex, cause, agegroup) %>%
+  mutate(.mu_interp = mean(val_interpolated, na.rm = TRUE),
+         .mu_step   = mean(rate_1,           na.rm = TRUE),
+         val_interpolated_raw = val_interpolated,          # keep the original
+         val_interpolated = if_else(
+           is.finite(.mu_interp) & .mu_interp > 0 & is.finite(.mu_step),
+           val_interpolated * (.mu_step / .mu_interp),
+           val_interpolated)) %>%
+  ungroup() %>%
+  dplyr::select(-.mu_interp, -.mu_step)
+
+# --- assertions: fail here rather than 3000 lines downstream ---------------
+gbd_band_check <- gbdpyr_interp %>%
+  filter(!is.na(rate_1), !is.na(val_interpolated)) %>%
+  group_by(measure, year, sex, cause, agegroup) %>%
+  summarise(mu_i = mean(val_interpolated), mu_s = mean(rate_1), .groups = "drop")
+
+# (a) every band mean now matches its source value
+bad_band <- gbd_band_check %>% filter(mu_s > 0) %>% mutate(ratio = mu_i / mu_s) %>%
+  filter(abs(ratio - 1) > 1e-6)
+if (nrow(bad_band) > 0) {
+  print(bad_band, n = 20)
+  stop(nrow(bad_band), " band(s) still differ from the source GBD band mean")
+}
+
+# (b) no positive source value was collapsed to zero by the guard
+stopifnot(nrow(filter(gbd_band_check, mu_s > 0, mu_i <= 0)) == 0)
+
+# (c) bands GBD reports as zero are now exactly zero
+stopifnot(nrow(filter(gbdpyr_interp, rate_1 == 0, val_interpolated != 0)) == 0)
+
+# (d) no negative rates
+stopifnot(nrow(filter(gbdpyr_interp, val_interpolated < 0)) == 0)
+
+message("mean-preserving rescale OK across ", nrow(gbd_band_check), " band cells")
+
 
 # Extract the 2018 incidence values
 gbdpyr <- gbdpyr_interp %>%
@@ -384,7 +447,7 @@ stopifnot(!any(duplicated(sites$agesexname)))
 
 ```{r, echo=FALSE}
 
-inc <- read_xlsx(here("melbourne/health/original/AIHW/cancer-incidence.xlsx"), sheet="Table S1a.1", skip=5, col_names=TRUE) %>% 
+inc <- read_xlsx(here("melbourne/preprocessing/health/original/AIHW/cancer-incidence.xlsx"), sheet="Table S1a.1", skip=5, col_names=TRUE) %>% 
     select(sex = Sex, age = "Age group (years)",
            site = "Cancer group/site",
            rate = "Age-specific rate\r\n(per 100,000)",
@@ -522,7 +585,7 @@ sex is from AIHW and interpolated data was generated above named incyr.
 # Get sheet with SA2 areas by SES and filter Victoria [SP: currently the filter for Victoria is commented out; is that intentional?] BZD: yes, to be able to check the with national level data
 
 
-excel_file <- loadWorkbook(here("melbourne/health/original/ATLAS 2/ACA 2 - Diagnosis relative estimates.xlsx"))
+excel_file <- loadWorkbook(here("melbourne/preprocessing/health/original/ATLAS 2/ACA 2 - Diagnosis relative estimates.xlsx"))
 
 # Get the sheet names
 sheet_names <- names(excel_file)
@@ -563,11 +626,11 @@ for (i in seq_along(sheet_names)) {
 }
 
 # Save the workbook with the updated sheets
-saveWorkbook(excel_file, here("melbourne/health/original/ATLAS 2/ATLAS_clean.xlsx"), overwrite = TRUE)
+saveWorkbook(excel_file, here("melbourne/preprocessing/health/original/ATLAS 2/ATLAS_clean.xlsx"), overwrite = TRUE)
 
 
 # Open file 
-excel_file <- here("melbourne/health/original/ATLAS 2/ATLAS_clean.xlsx")
+excel_file <- here("melbourne/preprocessing/health/original/ATLAS 2/ATLAS_clean.xlsx")
 
 # Get the names of the sheets in the Excel workbook
 diseases <- excel_sheets(excel_file)[-c(1:5)]
@@ -648,7 +711,7 @@ SA2_soc <- read_xlsx(excel_file, sheet="Geography", skip=11, col_names = TRUE, n
 
 # Population from 2016 census
 
-pop_SA2 <- read_csv(here("melbourne/health/original/ABS/Population by SA2 area.csv"), skip = 9, col_names = TRUE) %>%
+pop_SA2 <- read_csv(here("melbourne/preprocessing/health/original/ABS/Population by SA2 area.csv"), skip = 9, col_names = TRUE) %>%
   # Set the first row as column names
   { setNames(.[-1, ], unlist(.[1, ]))} %>%
    {names(.)[4] <- "population"; .}  %>%
@@ -659,6 +722,150 @@ pop_SA2 <- read_csv(here("melbourne/health/original/ABS/Population by SA2 area.c
          age = `AGEP Age`, 
          sa2_name = SA2) %>% 
   mutate(age=as.numeric(age))
+
+```
+
+## Population weights by IRSD quintile
+
+The socioeconomic disaggregation rescales each quintile's rate so that the
+weighted mean returns the age/sex input:
+`rate_soc = rate * rr_socio / sum(p_socio * rr_socio)`.
+
+`p_socio` was previously fixed at `1/5`. That is wrong: Melbourne's IRSD
+quintiles are equal-count by **SA2**, not by population, and advantaged SA2s
+are more populous. The actual shares run roughly 0.10-0.14 for quintile 1 and
+0.24-0.39 for quintile 5, and the gap widens with age as the surviving
+population concentrates in less deprived areas (quintile 5 goes from 0.293 at
+40-44 to 0.394 at 95+).
+
+The effect was a progressive downward drift in every IRSD-disaggregated cause:
+assigned prevalence ran at about 1.00 of GBD in middle age but 0.85-0.86 by
+95+ for dementia and coronary heart disease. Depression, the one cause with no
+socioeconomic disaggregation, showed no drift, which is what isolated this as
+the source.
+
+`p_socio_actual` below replaces the constant with the observed age- and
+sex-specific population share of each quintile. Five-year age bands are used
+rather than single years because the relative risks themselves are not
+age-specific, and single-year shares are noisy above age 90.
+
+```{r}
+
+# Greater Melbourne SA2 geography. The same file is read again later in this
+# document as `sa2` and `SA2_Melb`; it is needed here because the IRSD
+# lookup and the quintile population weights have moved earlier.
+sa2_geo_mel <- read_csv(
+  here("melbourne/preprocessing/health/original/ABS/SA2_2016_AUST.csv"),
+  col_types = "cccccccccccd") %>%
+  filter(GCCSA_NAME_2016 == "Greater Melbourne") %>%
+  transmute(sa2_code = as.numeric(SA2_MAINCODE_2016),
+            sa2_name = SA2_NAME_2016)
+
+# IRSD lookup, moved up from the "IRSD decile lookup" section below because
+# the cancer disaggregation needs it.
+# Load IRSD scores from ABS SEIFA 2016 SA2 file
+# Source: ABS Catalogue 2033.0.55.001, Table 1 (SA2 IRSD)
+# if the file structure differs.
+irsd_raw <- read_xls(
+  here("melbourne/preprocessing/health/original/ABS/2033055001 - sa2 indexes.xls"),
+  sheet = "Table 2",
+  skip  = 5
+)
+
+# Identify and rename the key columns: SA2 code, IRSD score, national decile
+irsd_raw <- irsd_raw %>%
+  rename_with(~c("sa2_code_str", "sa2_name", "sa2_population", "irsd_score", "irsd_rank", "irsd_decile_nat", "irsd_percentile_nat"),
+              .cols = c(1:4, 6:8)) %>%
+  mutate(sa2_code = suppressWarnings(as.numeric(sa2_code_str))) %>%
+  filter(!is.na(sa2_code)) %>% 
+  select(sa2_code, sa2_name, irsd_score, irsd_decile_nat) 
+
+# Build Melbourne-specific IRSD decile (10 groups, equal count within Melbourne)
+SA2_IRSD <- irsd_raw %>%
+  filter(sa2_code %in% sa2_geo_mel$sa2_code) %>%
+  dplyr::select(sa2_code, sa2_name, irsd_score, irsd_decile_nat) %>%
+  arrange(irsd_score) %>%
+  mutate(
+    # Melbourne-local decile (1 = most disadvantaged within Melbourne)
+    irsd_decile_mel = ntile(irsd_score, 10),
+    # For joining to quintile-level RR data: map decile pairs → quintile
+    # decile 1-2 → quintile 1, 3-4 → 2, 5-6 → 3, 7-8 → 4, 9-10 → 5
+    irsd_quintile_mel = ceiling(irsd_decile_mel / 2),
+    # NATIONAL IRSD quintile. This is the grouping the socioeconomic relative
+    # risks are indexed to: AIHW define their socioeconomic areas as national
+    # SEIFA 2016 IRSD quintiles ("the population is divided into 5
+    # socioeconomic groups, with roughly equal populations"), and the Cancer
+    # Atlas SIRs are likewise national. It is identical to the `socio` column
+    # carried through data_melbourne (verified: agreement 1.00 across all 309
+    # Melbourne SA2s).
+    #
+    # irsd_quintile_mel above re-ranks the 309 Melbourne SA2s against each
+    # other, which is a different grouping - it agrees with the national
+    # quintile for only 42.6% of SA2s (130 of 309). It is retained for
+    # descriptive/decile reporting but MUST NOT be used to assign disease
+    # rates, because those rates are defined on national quintiles.
+    irsd_quintile_nat = ceiling(irsd_decile_nat / 2)
+  )
+
+# Save for downstream use
+saveRDS(SA2_IRSD, file = here("melbourne/preprocessing/health/processed/sa2_irsd_deciles.rds"))
+
+# ---------------------------------------------------------------------------
+# Population share of each IRSD quintile, by age band and sex.
+# Melbourne ERP by SA2 (pop_SA2) joined to the Melbourne-local IRSD quintile.
+# ---------------------------------------------------------------------------
+p_socio_actual <- pop_SA2 %>%
+  mutate(sex = case_when(sex %in% c("Male", "Males", "male")     ~ "Male",
+                         sex %in% c("Female", "Females", "female") ~ "Female",
+                         .default = as.character(sex)),
+         age = as.numeric(age),
+         population = as.numeric(population)) %>%
+  filter(!is.na(age), !is.na(population)) %>%
+  inner_join(sa2_geo_mel, by = "sa2_name") %>%
+  inner_join(SA2_IRSD %>% dplyr::select(sa2_code, socio = irsd_quintile_nat),
+             by = "sa2_code") %>%
+  mutate(age_band5 = pmin(floor(age / 5) * 5, 95)) %>%
+  group_by(age_band5, sex, socio) %>%
+  summarise(pop = sum(population), .groups = "drop_last") %>%
+  mutate(p_socio = pop / sum(pop)) %>%
+  ungroup() %>%
+  dplyr::select(age_band5, sex, socio, p_socio)
+
+# Shares must sum to 1 within each age band and sex, and all five quintiles
+# must be present - a missing quintile would silently renormalise the rest.
+stopifnot(
+  all(abs(
+    p_socio_actual %>% group_by(age_band5, sex) %>%
+      summarise(s = sum(p_socio), .groups = "drop") %>% pull(s) - 1
+  ) < 1e-9),
+  all(p_socio_actual %>% count(age_band5, sex) %>% pull(n) == 5)
+)
+
+# Helper: attach p_socio to a frame that has single-year `age`, `sex` and
+# `socio`. sex labels differ between frames ("Females"/"Males" in the cancer
+# branch, "Female"/"Male" in the GBD branch), so they are harmonised here.
+add_p_socio <- function(d) {
+  out <- d %>%
+    mutate(.sex_key = case_when(
+             as.character(sex) %in% c("Male", "Males", "male")       ~ "Male",
+             as.character(sex) %in% c("Female", "Females", "female") ~ "Female",
+             .default = as.character(sex)),
+           .age_band5 = pmin(floor(as.numeric(age) / 5) * 5, 95),
+           .socio_key = as.integer(as.character(socio))) %>%
+    left_join(p_socio_actual,
+              by = c(".age_band5" = "age_band5", ".sex_key" = "sex",
+                     ".socio_key" = "socio"))
+  if (anyNA(out$p_socio))
+    stop("add_p_socio(): ", sum(is.na(out$p_socio)),
+         " rows got no population weight. Check sex labels and socio coding.")
+  out %>% dplyr::select(-.sex_key, -.age_band5, -.socio_key)
+}
+
+message("p_socio_actual built: quintile shares range ",
+        round(min(p_socio_actual$p_socio), 3), " to ",
+        round(max(p_socio_actual$p_socio), 3),
+        " (a constant 1/5 = 0.2 was assumed previously)")
+
 
 
 
@@ -718,7 +925,7 @@ data_sa2_sex <- data_combined %>%
          site = ifelse(site == "head and neck cancers", "head and neck cancer", site)) 
 
 
-## Combine with incidence data by age and sex
+## Combine with incidence data by age and sex (combined with GBD data)
 
 cancer_incidence_area <- data_sa2_sex %>% left_join(incyr, by=c("sex", "site")) %>%
          mutate(rate_area=ifelse(diff=="yes", as.numeric(SIR)*val_interpolated,     val_interpolated)) %>%
@@ -799,7 +1006,7 @@ whole of Australia.
 
 ## Compare data per SA2 and sex and data from national administrative sources by age, sex and combined with level of deprivation 
 
-cancerinc_socio <- read_xlsx(here("melbourne/health/original/AIHW/cancer_socioeconomic.xlsx"), 
+cancerinc_socio <- read_xlsx(here("melbourne/preprocessing/health/original/AIHW/cancer_socioeconomic.xlsx"), 
                              sheet="Table S10.7", skip=6, col_names = TRUE, n_max=90) %>%
   rename(site = `Cancer site/type (ICD-10 codes)`) %>%
   fill(site) %>%
@@ -850,8 +1057,11 @@ cancerinc <- cancerinc_agesex %>%
               select(site, socio, rr_socio = rr) %>%
               mutate(site = tolower(site)), 
             by=c("site","socio")) %>%
-  mutate(p_socio = 1/5,    # assumption
-         pRR = p_socio * rr_socio,
+  # was: p_socio = 1/5. Replaced with the observed population share of each
+  # IRSD quintile by age band and sex - see "Population weights by IRSD
+  # quintile" above.
+  add_p_socio() %>%
+  mutate(pRR = p_socio * rr_socio,
          socio = ordered(socio))
 
 sum_p <- cancerinc %>% 
@@ -1362,7 +1572,7 @@ cancer_incidence_area <- cancer_incidence_area %>%
   
 # Use 9 digits sa2 codes for compatibility with synthetic population
 
-areas <- read.csv(here("melbourne/health/original/ABS/SA2_2016_AUST.csv")) %>%
+areas <- read.csv(here("melbourne/preprocessing/health/original/ABS/SA2_2016_AUST.csv")) %>%
   select(c("SA2_MAINCODE_2016", "SA2_5DIGITCODE_2016")) %>%
   rename(sa2_code = SA2_5DIGITCODE_2016)
   
@@ -1371,7 +1581,7 @@ cancer_incidence_area <- cancer_incidence_area %>% left_join(areas) %>%
   rename(sa2_code = SA2_MAINCODE_2016) %>%
   mutate(sa2_code = as.numeric(sa2_code))
 
-saveRDS(cancer_incidence_area, file=here("melbourne/health/processed/cancer_incidence_final.rds"))
+saveRDS(cancer_incidence_area, file=here("melbourne/preprocessing/health/processed/cancer_incidence_final.rds"))
 
 ```
 
@@ -1437,7 +1647,7 @@ inc_cvd_dem_dia_copd_agesex <- gbdpyr %>%
   filter (cause %in% c("Stroke", "Ischemic heart disease", 
                        "Alzheimer's disease and other dementias",
                        "Diabetes mellitus type 2",
-                       "Chronic obstructive pulmonary disease")) %>%
+                       "Chronic obstructive pulmonary disease", "Parkinson's disease")) %>%
   dplyr::select(cause, age = ageyr, sex, rate = val_interpolated)
 
 ```
@@ -1453,7 +1663,7 @@ inc_cvd_dem_dia_copd_agesex <- gbdpyr %>%
 ```{r}
 # Stroke
 
-stroke_inc <- read_xlsx(here("melbourne/health/original/AIHW/cdv_dia_kid_socioeconomic.xlsx"), sheet="Table S2", skip=1, col_names = TRUE, n_max=30) %>%
+stroke_inc <- read_xlsx(here("melbourne/preprocessing/health/original/AIHW/cdv_dia_kid_socioeconomic.xlsx"), sheet="Table S2", skip=1, col_names = TRUE, n_max=30) %>%
   slice(-c(7:11, 18:26)) %>%
   mutate(sex = ifelse(row_number() <= 7, "Male", "Female")) %>%
   slice(-c(1,7)) %>%
@@ -1474,7 +1684,7 @@ stroke_inc <- read_xlsx(here("melbourne/health/original/AIHW/cdv_dia_kid_socioec
 
 # Cardiovascular disease (data is for deaths for CVDs, we will use it to adjust CHD/IHD incidence by age and sex)
 
-cvd_inc <- read_xlsx(here("melbourne/health/original/AIHW/cdv_dia_kid_socioeconomic.xlsx"), sheet="Table S3", skip=1, col_names = TRUE, n_max=30) %>%
+cvd_inc <- read_xlsx(here("melbourne/preprocessing/health/original/AIHW/cdv_dia_kid_socioeconomic.xlsx"), sheet="Table S3", skip=1, col_names = TRUE, n_max=30) %>%
   slice(-c(7:11, 18:26)) %>%
   mutate(sex = ifelse(row_number() <= 7, "Male", "Female")) %>%
   slice(-c(1,7)) %>%
@@ -1496,7 +1706,7 @@ cvd_inc <- read_xlsx(here("melbourne/health/original/AIHW/cdv_dia_kid_socioecono
 
 # Dementia (we use mortality data.  There is also hospitalisation data (dementia-hospital-care.xlsx, Table S9.6), but the socioeconomic area rates for hospitalisations are not differentiated by sex, whereas the mortality data shows  greater socioeconomic area variation for Females than Males.)
 
-dementia_inc <- read_xlsx(here("melbourne/health/original/AIHW/dementia-mortality.xlsx"), 
+dementia_inc <- read_xlsx(here("melbourne/preprocessing/health/original/AIHW/dementia-mortality.xlsx"), 
                           sheet = "S3.6", skip = 8, col_names = TRUE, n_max = 5) %>%
   rename_with( ~ c("category", "socio", "Male", "Female", "Person",
                    "MaleCrude", "FemaleCrude", "PersonCrude")) %>%
@@ -1516,7 +1726,7 @@ dementia_inc <- read_xlsx(here("melbourne/health/original/AIHW/dementia-mortalit
 
 # Diabetes (we use prevalence data. There is mortality data, but figures are low and diabetes as cause of deaths is likely under reported)
 
-diabetes_inc <- read_xlsx(here("melbourne/health/original/AIHW/cdv_dia_kid_socioeconomic.xlsx"), sheet="Table S7", skip=1, col_names = TRUE, n_max=30) %>%
+diabetes_inc <- read_xlsx(here("melbourne/preprocessing/health/original/AIHW/cdv_dia_kid_socioeconomic.xlsx"), sheet="Table S7", skip=1, col_names = TRUE, n_max=30) %>%
   slice(-c(7:11, 18:27)) %>%
   mutate(sex = ifelse(row_number() < 7, "Male", "Female")) %>%
   slice(-c(1, 7)) %>%
@@ -1539,7 +1749,7 @@ diabetes_inc <- read_xlsx(here("melbourne/health/original/AIHW/cdv_dia_kid_socio
 
 # COPD (we use mortality data.  There is prevalence data, but it is self-reported.)
 
-copd_inc <- read_xlsx(here("melbourne/health/original/AIHW/copd-mortality.xlsx"),
+copd_inc <- read_xlsx(here("melbourne/preprocessing/health/original/AIHW/copd-mortality.xlsx"),
             sheet = "Table Resp_Mort.2", skip = 4, col_names = TRUE) %>%
     filter(str_detect(Geography, "SEIFA")) %>%
   filter(Year == "2021" &  # SEIFA table only has 2021
@@ -1566,10 +1776,15 @@ copd_inc <- read_xlsx(here("melbourne/health/original/AIHW/copd-mortality.xlsx")
   mutate(cause="Chronic obstructive pulmonary disease") # to match gbd name
 
 
+## Parkinson: assume same as dementia
+
+parkinsons_inc <- dementia_inc %>%
+  mutate(cause = "Parkinson's disease")
+
 # Combined database with all four diseases
 
 inc_cvd_dem_dia_copd_socio <- bind_rows(cvd_inc, dementia_inc, diabetes_inc, 
-                                        stroke_inc, copd_inc) %>% 
+                                        stroke_inc, copd_inc, parkinsons_inc) %>% 
   arrange(cause, sex, socio)
 
 ```
@@ -1585,8 +1800,9 @@ cvd_dem_dia_copd_inc <- inc_cvd_dem_dia_copd_agesex %>%
     mutate(socio = rep(1:5, length.out=n())) %>%
     left_join(inc_cvd_dem_dia_copd_socio %>% select(cause, sex, socio, rr_socio = rr), 
               by = c("cause", "sex", "socio")) %>%
-    mutate(p_socio = 1/5,    # assumption
-           pRR = p_socio * rr_socio,
+    # was: p_socio = 1/5
+    add_p_socio() %>%
+    mutate(pRR = p_socio * rr_socio,
            socio = ordered(socio))
 
 sum_p <- cvd_dem_dia_copd_inc %>% 
@@ -1673,7 +1889,7 @@ cvd_dem_dia_copd_inc <- cvd_dem_dia_copd_inc %>%
   mutate(sex=as.character(sex))
 
 
-saveRDS(cvd_dem_dia_copd_inc, file=(here("melbourne/health/processed/cvd_dem_dia_copd_incidence_final.rds")))
+saveRDS(cvd_dem_dia_copd_inc, file=(here("melbourne/preprocessing/health/processed/cvd_dem_dia_copd_park_incidence_final.rds")))
 ```
 
 # Prevalence data
@@ -1701,6 +1917,11 @@ interpolation to the original data.
 
 ```{r}
 # Extract the prevalence values from the interpolated GDB data prepared above and plot the 2018 values
+# NOTE: this REDEFINES gbdpyr, which was the Incidence subset from the
+# interpolation chunk above. Everything before this line that uses gbdpyr
+# (notably inc_cvd_dem_dia_copd_agesex) expects the Incidence version.
+# Re-running any earlier chunk after this point silently substitutes
+# prevalence rates for incidence rates, with no error. Knit whole.
 gbdpyr <- gbdpyr_interp %>%
   filter(measure == "Prevalence")
 
@@ -1890,7 +2111,7 @@ The data used is as follows.
     'CHD Table 2'. This is prevalence data from AIHW, by socioeconomic
     quintile and sex, for 2017-18.
 
--   Dementia: `AIHW/dementia-mortality.xlsx`, Table S3.6. This is
+-   Dementia and Parkinson: `AIHW/dementia-mortality.xlsx`, Table S3.6. This is
     mortality data from AIHW, by socioeconomic quintile and sex, for
 
     2021. 
@@ -1937,7 +2158,7 @@ cancer_prevalence_area <- prev_sa2_sex_age %>%
   select(sa2_code, sa2_name, socio, site, age, sex, prob, rate_area, val_interpolated = rate) %>%
   mutate(rate_ave_age_sex = val_interpolated * 100000)
 
-saveRDS(cancer_prevalence_area, file=here("melbourne/health/processed/cancer_prevalence_area.rds"))
+saveRDS(cancer_prevalence_area, file=here("melbourne/preprocessing/health/processed/cancer_prevalence_area.rds"))
 
 ```
 
@@ -2069,7 +2290,7 @@ folder.
 
 ```{r}
 # Stroke
-stroke_prev <- read_xlsx(here("melbourne/health/original/AIHW/cvd-diabetes-comorbidities.xlsx"),
+stroke_prev <- read_xlsx(here("melbourne/preprocessing/health/original/AIHW/cvd-diabetes-comorbidities.xlsx"),
             sheet = "Stroke", skip = 30, col_names = TRUE, n_max = 6) %>%
     slice(-1) %>%
     rename_with( ~ c("socio", "MaleNo", "FemaleNo", "PersonNo", "blank1",
@@ -2094,7 +2315,7 @@ stroke_prev <- read_xlsx(here("melbourne/health/original/AIHW/cvd-diabetes-comor
   mutate(cause = "Stroke")
 
 # Coronary heart disease
-chd_prev <- read_xlsx(here("melbourne/health/original/AIHW/cvd-diabetes-comorbidities.xlsx"),
+chd_prev <- read_xlsx(here("melbourne/preprocessing/health/original/AIHW/cvd-diabetes-comorbidities.xlsx"),
             sheet = "CHD", skip = 25, col_names = TRUE, n_max = 9) %>%
     slice(-c(1:4)) %>%
   rename_with( ~ c("socio", "MaleNo", "FemaleNo", "PersonNo", "blank1",
@@ -2124,10 +2345,11 @@ chd_prev <- read_xlsx(here("melbourne/health/original/AIHW/cvd-diabetes-comorbid
 dementia_prev <- dementia_inc %>% mutate(cause = "All cause dementia")
 diabetes_prev <- diabetes_inc %>% mutate(cause = "Diabetes type 2")
 copd_prev <- copd_inc
+parkinsons_prev <- parkinsons_inc %>% mutate(cause = "Parkinson")
 
 # Combine all five diseases
 prev_cvd_dem_dia_copd_socio <- bind_rows(chd_prev, dementia_prev, diabetes_prev, 
-                                         stroke_prev, copd_prev) %>%
+                                         stroke_prev, copd_prev, parkinsons_prev) %>%
   arrange(cause, sex, socio)
 
 ```
@@ -2140,15 +2362,16 @@ disaggregate the age and sex data by socioeconomic status.
 ```{r}
 prev_cvd_dem_dia_copd_agesex <- prev_agesex %>%
   filter(cause %in% c("Stroke", "Coronary heart disease", "All cause dementia",
-                      "Diabetes type 2", "Chronic obstructive pulmonary disease"))
+                      "Diabetes type 2", "Chronic obstructive pulmonary disease", "Parkinson"))
 
 cvd_dem_dia_copd_prev <- prev_cvd_dem_dia_copd_agesex %>% 
     slice(rep(row_number(), each=5)) %>%
     mutate(socio = rep(1:5, length.out=n())) %>%
     left_join(prev_cvd_dem_dia_copd_socio %>% select(cause, sex, socio, rr_socio = rr), 
               by = c("cause", "sex", "socio")) %>%
-    mutate(p_socio = 1/5,    # assumption
-           pRR = p_socio * rr_socio,
+    # was: p_socio = 1/5
+    add_p_socio() %>%
+    mutate(pRR = p_socio * rr_socio,
            socio = ordered(socio))
 
 sum_p <- cvd_dem_dia_copd_prev %>% 
@@ -2164,7 +2387,7 @@ cvd_dem_dia_copd_prev <- cvd_dem_dia_copd_prev %>%
            sex = factor(sex), 
           prob = 1 - exp(-rate_soc))
 
-saveRDS(cvd_dem_dia_copd_prev, file=here("melbourne/health/processed/cvd_dem_dia_copd_prevalence.rds"))
+saveRDS(cvd_dem_dia_copd_prev, file=here("melbourne/preprocessing/health/processed/cvd_dem_dia_copd_park_prevalence.rds"))
 ```
 
 We are left with the incidence by age, sex and socioeconomic status in
@@ -2261,75 +2484,76 @@ depression_prevalence <- gbdpyr_interp %>%
   rename(rate = val_interpolated) %>%
   mutate(prob = 1 - exp(-rate))
 
-# Parkinson's disease prevalence (GBD age/sex only; no SES disaggregation available)
-# Parkinson's was not included in the main GBD download, so it is loaded from a
-# separately downloaded GBD 2021 file and processed with the identical pipeline.
-parkinson_gbd_raw <- read.csv(
-  here("melbourne/health/original/GBD/Parkinsons/2018/IHME-GBD_2021_DATA-933bcb4f-1.csv")
-)
 
-# GBD 2021 downloads use 'measure_name', 'sex_name', etc. Rename to match the
-# column names used by the rest of the pipeline.
-parkinson_gbd_raw <- parkinson_gbd_raw %>%
-  rename(measure  = measure_name,
-         sex      = sex_name,
-         age      = age_name,
-         cause    = cause_name,
-         metric   = metric_name,
-         location = location_name)
-
-# Apply the same pre-processing as the main gbdp block
-parkinson_gbdp <- parkinson_gbd_raw %>%
-  filter(metric %in% "Rate", measure %in% "Prevalence") %>%
-  select(-any_of(c("location", "upper", "lower",
-                   "measure_id", "location_id", "sex_id",
-                   "age_id", "cause_id", "metric_id"))) %>%
-  filter(!age %in% "All ages") %>%
-  mutate(rate_1 = val / 100000) %>%
-  mutate(age = gsub(" years", "", age)) %>%
-  tidyr::extract(age, c("from_age", "to_age"), "(.+)-(.+)",
-                 remove = FALSE, convert = TRUE) %>%
-  mutate(
-    from_age = case_when(age == "95+" ~ 95L, age == "<5" ~ 0L, TRUE ~ from_age),
-    to_age   = case_when(age == "95+" ~ 99L, age == "<5" ~ 4L, TRUE ~ to_age),
-    agediff  = to_age - from_age + 1,
-    val1yr   = rate_1
-  ) %>%
-  rename(agegroup = age)
-
-# Stretched 5-year-to-1-year frame (used for validation join after interpolation)
-parkinson_gbdpyrd5 <- parkinson_gbdp[
-    rep(seq_len(nrow(parkinson_gbdp)), parkinson_gbdp$agediff), ] %>%
-  mutate(ageyr = from_age + sequence(parkinson_gbdp$agediff) - 1) %>%
-  select(measure, ageyr, sex, agegroup, from_age, to_age, cause, year, val1yr, rate_1)
-
-# Interpolate from 5-year age groups to single years using the same function
-# (disagg_smooth_spline) as all other GBD diseases
-parkinson_grp <- parkinson_gbdp %>%
-  group_by(measure, year, sex, cause) %>%
-  arrange(measure, year, sex, cause, from_age)
-
-parkinson_interp <- group_modify(parkinson_grp, disagg_smooth_spline) %>%
-  ungroup() %>%
-  left_join(parkinson_gbdpyrd5, by = c("measure", "year", "ageyr", "sex", "cause"))
-
-# Extract 2018 prevalence and compute annual probability
-parkinson_prevalence <- parkinson_interp %>%
-  filter(measure == "Prevalence" & year == 2018) %>%
-  rename(rate = val_interpolated) %>%
-  mutate(prob = 1 - exp(-rate))
-
-cat("parkinson_prevalence: rows =", nrow(parkinson_prevalence),
-    "| ages =", n_distinct(parkinson_prevalence$ageyr),
-    "| sexes =", paste(sort(unique(parkinson_prevalence$sex)), collapse = ", "), "\n")
+### BELEN (17/08/2026) to be deleted as included in earlier pipeline, delete once confirm in final output. 
+# # Parkinson's disease prevalence (GBD age/sex only; no SES disaggregation available)
+# # Parkinson's was not included in the main GBD download, so it is loaded from a
+# # separately downloaded GBD 2021 file and processed with the identical pipeline.
+# parkinson_gbd_raw <- read.csv(
+#   here("melbourne/preprocessing/health/original/GBD/Parkinsons/2018/IHME-GBD_2021_DATA-933bcb4f-1.csv")
+# )
+# 
+# # GBD 2021 downloads use 'measure_name', 'sex_name', etc. Rename to match the
+# # column names used by the rest of the pipeline.
+# parkinson_gbd_raw <- parkinson_gbd_raw %>%
+#   rename(measure  = measure_name,
+#          sex      = sex_name,
+#          age      = age_name,
+#          cause    = cause_name,
+#          metric   = metric_name,
+#          location = location_name)
+# 
+# # Apply the same pre-processing as the main gbdp block
+# parkinson_gbdp <- parkinson_gbd_raw %>%
+#   filter(metric %in% "Rate", measure %in% "Prevalence") %>%
+#   select(-any_of(c("location", "upper", "lower",
+#                    "measure_id", "location_id", "sex_id",
+#                    "age_id", "cause_id", "metric_id"))) %>%
+#   filter(!age %in% "All ages") %>%
+#   mutate(rate_1 = val / 100000) %>%
+#   mutate(age = gsub(" years", "", age)) %>%
+#   tidyr::extract(age, c("from_age", "to_age"), "(.+)-(.+)",
+#                  remove = FALSE, convert = TRUE) %>%
+#   mutate(
+#     from_age = case_when(age == "95+" ~ 95L, age == "<5" ~ 0L, TRUE ~ from_age),
+#     to_age   = case_when(age == "95+" ~ 99L, age == "<5" ~ 4L, TRUE ~ to_age),
+#     agediff  = to_age - from_age + 1,
+#     val1yr   = rate_1
+#   ) %>%
+#   rename(agegroup = age)
+# 
+# # Stretched 5-year-to-1-year frame (used for validation join after interpolation)
+# parkinson_gbdpyrd5 <- parkinson_gbdp[
+#     rep(seq_len(nrow(parkinson_gbdp)), parkinson_gbdp$agediff), ] %>%
+#   mutate(ageyr = from_age + sequence(parkinson_gbdp$agediff) - 1) %>%
+#   select(measure, ageyr, sex, agegroup, from_age, to_age, cause, year, val1yr, rate_1)
+# 
+# # Interpolate from 5-year age groups to single years using the same function
+# # (disagg_smooth_spline) as all other GBD diseases
+# parkinson_grp <- parkinson_gbdp %>%
+#   group_by(measure, year, sex, cause) %>%
+#   arrange(measure, year, sex, cause, from_age)
+# 
+# parkinson_interp <- group_modify(parkinson_grp, disagg_smooth_spline) %>%
+#   ungroup() %>%
+#   left_join(parkinson_gbdpyrd5, by = c("measure", "year", "ageyr", "sex", "cause"))
+# 
+# # Extract 2018 prevalence and compute annual probability
+# parkinson_prevalence <- parkinson_interp %>%
+#   filter(measure == "Prevalence" & year == 2018) %>%
+#   rename(rate = val_interpolated) %>%
+#   mutate(prob = 1 - exp(-rate))
+# 
+# cat("parkinson_prevalence: rows =", nrow(parkinson_prevalence),
+#     "| ages =", n_distinct(parkinson_prevalence$ageyr),
+#     "| sexes =", paste(sort(unique(parkinson_prevalence$sex)), collapse = ", "), "\n")
 
 ```
 
 # Mortality data
 
 This section shows how mortality data for the JIBE Melbourne
-microsimulation is obtained and processed, giving the R code to
-reproduce the analysis.
+microsimulation is obtained and processed.
 
 The aim is to produce data describing the annual risk of death for a
 synthetic individual in the microsimulation model.
@@ -2352,7 +2576,7 @@ the SA2 areas and their mapping to larger areas.
 [Source](https://www.abs.gov.au/ausstats/abs@.nsf/mf/1270.0.55.001)
 
 ```{r}
-sa2 <- read_csv(here("melbourne/health/original/ABS/SA2_2016_AUST.csv"), col_types = "cccccccccccd")
+sa2 <- read_csv(here("melbourne/preprocessing/health/original/ABS/SA2_2016_AUST.csv"), col_types = "cccccccccccd")
 ```
 
 ### Mortality by year of age and sex, for Victoria state (not by smaller areas)
@@ -2364,7 +2588,7 @@ persons dying between exact age x and exact age x+1". For presentation,
 this is converted to a rate per 1000 people.
 
 ```{r}
-dats <- read.csv(here("melbourne/health/original/ABS/3302055001do001_20162018_Table_1.2.csv"),skip=6,
+dats <- read.csv(here("melbourne/preprocessing/health/original/ABS/3302055001do001_20162018_Table_1.2.csv"),skip=6,
          na=c("","np"), nrows=101)[,1:9]
 mf <- rep(c("male","female"),each=4)
 names1 <- rep(c("denom","rate","personyears","le"), 2)
@@ -2383,7 +2607,7 @@ victoria_lifetable <- dats |>
 # save the lifetable as the mortality rates for the base year (2018)
 mort_base <- victoria_lifetable %>%
   dplyr::select(age, sex, rate)
-saveRDS(mort_base, here("melbourne/health/processed/mort_base.rds"))
+saveRDS(mort_base, here("melbourne/preprocessing/health/processed/mort_base.rds"))
 ```
 
 ### Mortality by SA2 small areas in Victoria (not by age and sex)
@@ -2406,7 +2630,7 @@ as a weighted average, weighted by the population in each area
 
 ```{r}
 #| cache: true
-deaths_sa2 <- rjson::fromJSON(file=here("melbourne/health/original/aurin/au-govt-abs-abs-deaths-sa2-2012-2020-sa2-2016.json")) |>
+deaths_sa2 <- rjson::fromJSON(file=here("melbourne/preprocessing/health/original/aurin/au-govt-abs-abs-deaths-sa2-2012-2020-sa2-2016.json")) |>
   pluck("features") |>
   tibble() |>
   set_names("area") |>
@@ -2434,7 +2658,7 @@ in the same format as the SA2 data.
 
 ```{r}
 #| cache: true
-deaths_sa3 <- rjson::fromJSON(file=here("melbourne/health/original/aurin/au-govt-abs-abs-deaths-sa3-2012-2020-sa3-2016.json")) |>
+deaths_sa3 <- rjson::fromJSON(file=here("melbourne/preprocessing/health/original/aurin/au-govt-abs-abs-deaths-sa3-2012-2020-sa3-2016.json")) |>
   pluck("features") |>
   tibble() |>
   set_names("area") |>
@@ -2467,6 +2691,7 @@ victoria_sa2_deaths <- deaths_sa2 |>
            
 melbourne_sa2_deaths <- victoria_sa2_deaths |> 
   filter(sa2_code %in% sa2$SA2_MAINCODE_2016[sa2$GCCSA_NAME_2016=="Greater Melbourne"])
+write.csv(victoria_sa2_deaths, here("melbourne/preprocessing/health/processed/deaths_vic_sa2.csv"))
 ```
 
 ### Effects of education on mortality, by age
@@ -2493,36 +2718,46 @@ educ_mort <- as.data.frame(rbind(rate25, rate45, rate65)) |>
   select(agegroup, educ, rr_educ) 
 ```
 
-### Education by area
+### Education by area (Belen: 17/08/2026, changed education prevalnce file)
 
-Proportion in each area who have completed the equivalent of
-secondary-school ("medium" education), and proportion with a bachelor's
-degree ("high" education), by area. From the 2016 census,
-[source](https://data.aurin.org.au/dataset/au-govt-abs-abs-data-by-region-education-and-employment-asgs-sa2-2011-2019-sa2-2016).
+ Education by area, age group and sex, 2016 Census HEAP
+ (Highest Educational Attainment - Person), Greater Melbourne SA2s.
 
-This data will be required to appropriately produce mortality rates
-disagreggated by both area and education (see below).
+ HEAP is a single mutually exclusive classification, so the three levels
+ are a genuine partition. Definitions in the source file (verified):
+   high   = Postgraduate Degree + Graduate Diploma/Certificate + Bachelor
+   medium = Advanced Diploma/Diploma + Certificate III & IV
+            + Secondary Education Years 10 and above
+   low    = Certificate I & II + Secondary Education Years 9 and below
+ "Supplementary Codes", "Not stated" and "Not applicable" are excluded,
+ i.e. non-response (7.6% of the 15+ population) is redistributed
+ proportionally across the three levels.
 
 ```{r}
-educarea <- read.csv(here("melbourne/health/original/aurin/education_sa2_aurin.csv")) |>
-  filter(yr==2016) |>
-  select(sa2_maincode_2016, 
-         sa2_name_2016, 
-         perc_school = hghst_yr_schl_cmpltd_prsns_agd_15_yrs_cnss_12_eqvlnt_pc,
-         perc_degree = prsns_nn_schl_qlfctns_agd_15_yrs_cnss_bchlr_dgre_pc) |>
-  mutate(high = perc_degree/100, 
-         medium = (perc_school - perc_degree)/100,
-         low = 1 - perc_school / 100) |>
-  select(sa2_code = sa2_maincode_2016, high, medium, low) |>
-  mutate(sa2_code =  as.character(sa2_code)) |>
-  left_join(sa2, join_by(sa2_code == SA2_MAINCODE_2016)) |>
-  filter(sa2_code %in% sa2$SA2_MAINCODE_2016[sa2$GCCSA_NAME_2016=="Greater Melbourne"]) |>
-  select(sa2_code, high, medium, low)
-missing_areas <- unique(c(setdiff(melbourne_sa2_deaths$sa2_code, 
-                                  educarea$sa2_code), 
-                          educarea$sa2_code[is.na(educarea$high)]))
+educarea_counts <- read_csv(
+  here("melbourne/preprocessing/health/original/abs/melb_sa2_eduHEAP_age_gender_2016.csv"),
+  show_col_types = FALSE) |>
+  fill(SA2, Age) |>                       # source has merged cells
+  mutate(sa2_code = as.character(SA2),
+         sex      = Sex,
+         age_lo   = as.numeric(str_extract(Age, "^\\d+")),
+         agegroup = cut(age_lo, c(0, 25, 45, 65, 85, Inf),
+                        right = FALSE, include.lowest = TRUE)) |>
+  # Ages 0-14 have "Not applicable" folded into `low` in the source file.
+  # Excluded here so the [0,25) composition is based on 15-24 year olds.
+  filter(age_lo >= 15) |>
+  group_by(sa2_code, sex, agegroup) |>
+  summarise(across(c(low, medium, high), sum), .groups = "drop") |>
+  mutate(total = low + medium + high)
 
+# Cells with no classified population (airports, racecourse, industrial areas)
+missing_cells <- educarea_counts |> filter(total == 0) |>
+  select(sa2_code, sex, agegroup)
+missing_areas <- unique(c(setdiff(melbourne_sa2_deaths$sa2_code,
+                                  educarea_counts$sa2_code),
+                          missing_cells$sa2_code))
 missing_areanames <- sa2$SA2_NAME_2016[sa2$SA2_MAINCODE_2016 %in% missing_areas]
+
 ```
 
 `r length(missing_areas)` areas do not have the relevant education data
@@ -2531,17 +2766,25 @@ proportion in all of Melbourne with high/medium/low education, to impute
 for these areas.
 
 ```{r}
-educ_ave <- educarea |>
-  left_join(victoria_sa2_deaths |> select(sa2_code, pop), by="sa2_code") |>
-  mutate(high = sum(pop*high, na.rm = TRUE)/sum(pop,na.rm=TRUE),
-         medium = sum(pop*medium, na.rm = TRUE)/sum(pop,na.rm=TRUE),
-         low = 1 - high - medium) |>
-  select(high, medium, low) |>
-  head(1)
-educarea <- educarea |> 
-  filter(!is.na(high), !is.na(medium)) |>
-  rbind(data.frame(sa2_code = missing_areas) |>
-          cross_join(educ_ave))
+educ_ave <- educarea_counts |>
+  group_by(sex, agegroup) |>
+  summarise(across(c(low, medium, high), sum), .groups = "drop") |>
+  mutate(total = low + medium + high,
+         across(c(low, medium, high), ~ .x / total)) |>
+  select(sex, agegroup, low, medium, high)
+
+educarea <- educarea_counts |>
+  mutate(across(c(low, medium, high), ~ ifelse(total > 0, .x / total, NA_real_))) |>
+  select(sa2_code, sex, agegroup, low, medium, high) |>
+  rows_patch(
+    educarea_counts |> filter(total == 0) |>
+      select(sa2_code, sex, agegroup) |>
+      left_join(educ_ave, by = c("sex", "agegroup")),
+    by = c("sa2_code", "sex", "agegroup"))
+
+stopifnot(nrow(educarea) == 309 * 2 * 5,
+          !anyNA(educarea),
+          all(abs(rowSums(educarea[c("low","medium","high")]) - 1) < 1e-9))
 ```
 
 ## Combining data sources
@@ -2641,42 +2884,41 @@ The effects of education on mortality are published for three age groups
 are assumed to be independent of education level.
 
 ```{r}
-mort_disagg <- deaths_age_sa2 |> 
-  left_join(educarea, by="sa2_code") |>
-  pivot_longer(cols = c("high","medium","low"), 
-               names_to = "educ", values_to = "p_educ") |>
+mort_disagg <- deaths_age_sa2 |>
   mutate(agegroup = cut(age, c(0, 25, 45, 65, 85, Inf),
-                        right=FALSE, include.lowest = TRUE)) |>
-  left_join(educ_mort, by=c("agegroup","educ")) |>
-  mutate(pRR = rr_educ * p_educ) 
+                        right = FALSE, include.lowest = TRUE)) |>
+  left_join(educarea, by = c("sa2_code", "sex", "agegroup")) |>
+  pivot_longer(cols = c("high", "medium", "low"),
+               names_to = "educ", values_to = "p_educ") |>
+  left_join(educ_mort, by = c("agegroup", "educ")) |>
+  mutate(pRR = rr_educ * p_educ)
 
-sum_p <- mort_disagg |> group_by(age, sa2_code) |> 
-  summarise(sum_pRR = sum(pRR), .groups="drop")
+# NOTE: sex added to the grouping - p_educ now varies by sex
+sum_p <- mort_disagg |> group_by(age, sex, sa2_code) |>
+  summarise(sum_pRR = sum(pRR), .groups = "drop")
 
-mort_disagg <- mort_disagg |> 
-  left_join(sum_p, by=c("age","sa2_code")) |>
+mort_disagg <- mort_disagg |>
+  left_join(sum_p, by = c("age", "sex", "sa2_code")) |>
   rename(rate_ave_educ = rate1000) |>
-  mutate(disag_educ = ifelse(between(age, 25, 84) & 
-                               (!(sa2_code %in% missing_areas)), 
-                             rr_educ / sum_pRR, 1),
+  mutate(disag_educ = ifelse(between(age, 25, 84), rr_educ / sum_pRR, 1),
          rate = rate_ave_educ * disag_educ) |>
-  # these 'rates' are derived from qx ("the proportion of persons dying between 
-  # exact age x and exact age x+1"), so treat as a probability and calculate rate
-  mutate(prob = rate / 1000,  # note 'rate' was per 1000 people
+  mutate(prob = rate / 1000,
          rate = -log(1 - prob) * 1000) %>%
-  filter(sa2_code %in% sa2$SA2_MAINCODE_2016[sa2$GCCSA_NAME_2016=="Greater Melbourne"])
+  filter(sa2_code %in% sa2$SA2_MAINCODE_2016[sa2$GCCSA_NAME_2016 == "Greater Melbourne"])
 
-# save the combined disaggregation factors for SA2 and education (should be 4635 rows:
-# 309 SA2s * 3 education levels * 5 age groups)
+# NOTE: sex added - 309 SA2 x 3 educ x 5 agegroups x 2 sexes = 9270 rows
 mort_disagg_factors <- mort_disagg %>%
   mutate(disagg_factor = RR * disag_educ) %>%
-  dplyr::select(sa2_code, sa2_name, educ, agegroup, disagg_factor) %>%
+  dplyr::select(sa2_code, sa2_name, sex, educ, agegroup, disagg_factor) %>%
   distinct()
-saveRDS(mort_disagg_factors, here("melbourne/health/processed/mort_disagg_factors.rds"))
+stopifnot(nrow(mort_disagg_factors) == 9270)
+saveRDS(mort_disagg_factors,
+        here("melbourne/preprocessing/health/processed/mort_disagg_factors.rds"))
 
 mort_disagg <- mort_disagg %>%
   select(age, sex, sa2_code, sa2_name, educ, rate, prob)
-saveRDS(mort_disagg, file=here("melbourne/health/processed/mort_disagg.rds"))
+stopifnot(nrow(mort_disagg) == 187254)
+saveRDS(mort_disagg, here("melbourne/preprocessing/health/processed/mort_disagg.rds"))
 
 ```
 
@@ -2747,7 +2989,7 @@ file, then save required output files.
 ```{r}
 
 # SA2 codes
-SA2_Melb <- read.csv(here("melbourne/health/original/ABS/SA2_2016_AUST.csv")) %>%
+SA2_Melb <- read.csv(here("melbourne/preprocessing/health/original/ABS/SA2_2016_AUST.csv")) %>%
   dplyr::select(SA2_MAINCODE_2016, SA2_5DIGITCODE_2016, GCCSA_NAME_2016) %>%
   filter(GCCSA_NAME_2016 == "Greater Melbourne")
 
@@ -2755,67 +2997,117 @@ SA2_Melb <- read.csv(here("melbourne/health/original/ABS/SA2_2016_AUST.csv")) %>
 
 ## IRSD decile lookup for Greater Melbourne SA2s
 
-The ABS SEIFA file (catalogue 2033.0.55.001) contains the Index of Relative
-Socio-Economic Disadvantage (IRSD) score and national decile for each SA2.
-We compute Melbourne-specific decile ranks (i.e. relative disadvantage within
-the study area, analogous to Manchester's IMD deciles) in addition to retaining
-the national decile for comparability.
+The ABS SEIFA file (catalogue 2033.0.55.001) contains the Index of
+Relative Socio-Economic Disadvantage (IRSD) score and national decile
+for each SA2. We compute Melbourne-specific decile ranks (i.e. relative
+disadvantage within the study area, analogous to Manchester's IMD
+deciles) in addition to retaining the national decile for comparability.
 
 This lookup (`SA2_IRSD`) is used to replace the coarse quintile `socio`
-variable with a 10-group decile in the health transitions prevalence output
-(`SM_prev`). Note: for conditions where only quintile-level relative-risk data
-are available (AIHW sources), deciles are mapped back to their parent quintile
-for the disaggregation step — upgrading to true decile-level RRs requires new
-data acquisition.
+variable with a 10-group decile in the health transitions prevalence
+output (`SM_prev`). Note: for conditions where only quintile-level
+relative-risk data are available (AIHW sources), deciles are mapped back
+to their parent quintile for the disaggregation step — upgrading to true
+decile-level RRs requires new data acquisition.
 
 ```{r}
 
-# Load IRSD scores from ABS SEIFA 2016 SA2 file
-# Source: ABS Catalogue 2033.0.55.001, Table 1 (SA2 IRSD)
-# if the file structure differs.
-irsd_raw <- read_xls(
-  here("melbourne/health/original/ABS/2033055001 - sa2 indexes.xls"),
-  sheet = "Table 2",
-  skip  = 5
-)
+# NOTE: the IRSD lookup is now built earlier in this document, immediately
+# after pop_SA2, because the socioeconomic disaggregation of cancer
+# incidence needs the quintile population weights before this point.
+# SA2_IRSD and p_socio_actual are already in scope here.
+stopifnot(exists("SA2_IRSD"), exists("p_socio_actual"))
 
-# Identify and rename the key columns: SA2 code, IRSD score, national decile
-irsd_raw <- irsd_raw %>%
-  rename_with(~c("sa2_code_str", "sa2_name", "sa2_population", "irsd_score", "irsd_rank", "irsd_decile_nat", "irsd_percentile_nat"),
-              .cols = c(1:4, 6:8)) %>%
-  mutate(sa2_code = suppressWarnings(as.numeric(sa2_code_str))) %>%
-  filter(!is.na(sa2_code)) %>% 
-  select(sa2_code, sa2_name, irsd_score, irsd_decile_nat) 
-
-# Build Melbourne-specific IRSD decile (10 groups, equal count within Melbourne)
-SA2_IRSD <- irsd_raw %>%
-  filter(sa2_code %in% SA2_Melb$SA2_MAINCODE_2016) %>%
-  dplyr::select(sa2_code, sa2_name, irsd_score, irsd_decile_nat) %>%
-  arrange(irsd_score) %>%
-  mutate(
-    # Melbourne-local decile (1 = most disadvantaged within Melbourne)
-    irsd_decile_mel = ntile(irsd_score, 10),
-    # For joining to quintile-level RR data: map decile pairs → quintile
-    # decile 1-2 → quintile 1, 3-4 → 2, 5-6 → 3, 7-8 → 4, 9-10 → 5
-    irsd_quintile_mel = ceiling(irsd_decile_mel / 2)
-  )
-
-# Save for downstream use
-saveRDS(SA2_IRSD, file = here("melbourne/health/processed/sa2_irsd_deciles.rds"))
-
-cat("IRSD decile lookup built for", nrow(SA2_IRSD), "SA2s in Greater Melbourne.\n")
-cat("Melbourne-local decile distribution:\n")
-print(table(SA2_IRSD$irsd_decile_mel))
 
 ```
 
 ```{r}
-data_melbourne <- mort_disagg %>% 
-  bind_rows(cancer_incidence_area, cancer_prevalence_area, 
-            cvd_dem_dia_copd_inc, cvd_dem_dia_copd_prev, 
-            depression_incidence, depression_prevalence) %>%
-  mutate(measure=tolower(measure)) %>%
-  
+# ---------------------------------------------------------------------------
+# Harmonise the component frames BEFORE binding them.
+#
+
+# canonical column set 
+std_cols <- c("age", "sex", "sa2_code", "sa2_name", "educ",
+              "rate", "prob", "cause", "measure", "socio")
+
+# socio arrives in three encodings across the sources:
+#   numeric 1..5                                        (cancer_incidence_area,
+#                                                        cvd_dem_dia_copd_inc)
+#   ordered factor "1 (most deprived)".."5 (least deprived)" (cvd_..._prev)
+#   character "Most disadvantaged".."Most advantaged"    (cancer_prevalence_area)
+# Normalise all to numeric 1..5, 1 = most disadvantaged.
+recode_socio <- function(x) {
+  if (is.numeric(x)) return(as.numeric(x))
+  x <- as.character(x)                        # ordered factor -> its labels
+  case_when(
+    x %in% c("1", "1 (most deprived)",  "Most disadvantaged") ~ 1,
+    x %in% c("2",                       "Disadvantaged")      ~ 2,
+    x %in% c("3", "Middle SES",         "Middle")             ~ 3,
+    x %in% c("4",                       "Advantaged")         ~ 4,
+    x %in% c("5", "5 (least deprived)", "Most advantaged")    ~ 5,
+    .default = NA_real_                       # "Not classified"
+  )
+}
+
+standardise <- function(d, cause = NULL, measure = NULL) {
+
+  d <- as_tibble(d)
+
+  # alternative column names used by the frames that were never cleaned
+  if (!"cause" %in% names(d) && "site"  %in% names(d)) d <- rename(d, cause = site)
+  if (!"age"   %in% names(d) && "ageyr" %in% names(d)) d <- rename(d, age   = ageyr)
+  if ("ageyr" %in% names(d) && "age" %in% names(d)) {
+    d <- mutate(d, age = ifelse(is.na(age), ageyr, age))   # complete age from ageyr
+  }
+
+  # Always prefer the SES-disaggregated rate where one exists.
+  # cvd_dem_dia_copd_prev carries BOTH `rate` (the age/sex average) and
+  # `rate_soc` (disaggregated), and its `prob` was built from rate_soc. Taking
+  # `rate` would leave rate and prob describing different quantities - all 4,800
+  # rows differ, by -42% to +58%.
+  if ("rate_soc" %in% names(d)) {
+    d <- mutate(d, rate = rate_soc)
+  } else if (!"rate" %in% names(d) && "rate_area" %in% names(d)) {
+    d <- rename(d, rate = rate_area)
+  }
+
+  # stamp cause / measure on the frames that carry neither
+  if (!is.null(cause))   d$cause   <- cause
+  if (!is.null(measure)) d$measure <- measure
+
+  # add any still-missing canonical columns as NA
+  for (nm in setdiff(std_cols, names(d))) d[[nm]] <- NA
+
+  d %>%
+    mutate(
+      age      = as.numeric(age),
+      sex      = as.character(sex),
+      sa2_code = as.numeric(sa2_code),   # numeric; 5- or 9-digit left as found
+      sa2_name = as.character(sa2_name),
+      educ     = as.character(educ),
+      socio    = recode_socio(socio),
+      cause    = as.character(cause),
+      measure  = as.character(measure),
+      rate     = as.numeric(rate),
+      prob     = as.numeric(prob)
+    ) %>%
+    dplyr::select(all_of(std_cols))
+}
+
+data_melbourne <- bind_rows(
+    # mort_disagg has neither cause nor measure. "deaths" is required by the
+    # mort_inc_base filter below; "all cause" is mapped to all_cause_mortality
+    # by the case_when that follows.
+    standardise(mort_disagg,            cause = "all cause", measure = "deaths"),
+    standardise(cancer_incidence_area,  measure = "incidence"),
+    standardise(cancer_prevalence_area, measure = "prevalence"),
+    standardise(cvd_dem_dia_copd_inc,   measure = "incidence"),
+    standardise(cvd_dem_dia_copd_prev,  measure = "prevalence"),
+    standardise(depression_incidence,   measure = "incidence"),
+    standardise(depression_prevalence,  measure = "prevalence")
+  ) %>%
+  mutate(measure = tolower(measure)) %>%
+
   # standardise disease names
   mutate(cause = tolower(cause)) %>%
   mutate(cause = case_when(
@@ -2823,119 +3115,281 @@ data_melbourne <- mort_disagg %>%
     cause == "all cause"                               ~ "all_cause_mortality",
     cause == "chronic obstructive pulmonary disease"   ~ "copd",
     cause == "ischemic heart disease"                  ~ "coronary_heart_disease",
+    cause == "coronary heart disease"                  ~ "coronary_heart_disease",
     cause == "depressive disorders"                    ~ "depression",
     cause == "diabetes mellitus type 2"                ~ "diabetes",
     cause == "diabetes type 2"                         ~ "diabetes",
     cause == "parkinson"                               ~ "parkinson",
+    cause == "parkinson's disease"                     ~ "parkinson",
     .default = cause
   )) %>%
   mutate(cause = gsub(" ", "_", cause)) %>%
+
   
-  # complete age from ageyr where necessary
-  mutate(age = ifelse(is.na(age) & !is.na(ageyr), ageyr, age)) %>%
   
   # filter to Greater Melbourne, where SA2 is available
+  # (the 5-digit branch is what lets cancer prevalence through)
   filter(sa2_code %in% SA2_Melb$SA2_MAINCODE_2016 | 
            sa2_code %in% SA2_Melb$SA2_5DIGITCODE_2016 | 
            is.na(sa2_code)) %>%
 
-  select(age, sex, sa2_code, sa2_name, educ, rate, prob, cause, measure, socio)
+  dplyr::select(age, sex, sa2_code, sa2_name, educ, rate, prob, cause, measure, socio)
 
-write_csv(data_melbourne, file=here("melbourne/health/processed/data_melbourne.csv"))
+# --- checks: fail fast rather than writing a silently broken file -----------
+
+# every row must be labelled. Previously mortality rows had no cause (so the
+# "all cause" mapping never fired) and cancer prevalence rows had no measure.
+stopifnot(!any(is.na(data_melbourne$cause)))
+stopifnot(!any(is.na(data_melbourne$measure)))
+
+# cancer prevalence must still be 5-digit and everything else 9-digit, or the
+# prev_sa2 / mort_inc_sa2 blocks below will silently drop rows
+data_melbourne %>%
+  filter(!is.na(sa2_code)) %>%
+  mutate(digits = nchar(as.character(sa2_code))) %>%
+  count(measure, digits) %>%
+  print(n = Inf)
+
+data_melbourne %>% count(measure, cause) %>% print(n = Inf)
+
+```
+
+## Restricting output to the modelled disease set
+
+The pipeline derives rates for more causes than the health model
+consumes. The final written datasets are restricted to the agreed list
+below; everything upstream is left untouched so the intermediate frames,
+plots and the `SA2_SES` lookup (which is derived from `data_melbourne`
+*after* it is written) continue to behave as before.
+
+Causes computed but **not** written: `kidney_cancer`, `prostate_cancer`,
+`malignant_melanoma`, `myeloma`, `major_depression`, and the
+all-cancers-combined series (`all_cancers` / `all_cause_cancer`). The
+all-cancers series is used upstream as the socioeconomic proxy for
+esophageal, gastric cardia and myeloid leukemia, so it must stay in the
+pipeline even though it is not written out. If `Diseases.java` still
+expects `all_cause_cancer`, add it back to `keep_causes_silo` below.
+
+Two vectors are needed because cause names differ between the
+intermediate frames and the SILO/MITO outputs: `SM` and `SM_prev` rename
+`head_and_neck_cancer` to `head_neck_cancer`.
+
+```{r}
+
+# Agreed modelled disease set. ICD-10 codes are the project's intended
+# definitions; where the source data uses a broader or narrower grouping
+# this is recorded in the `sites` table near the top of this document.
+keep_causes <- c(
+  "all_cause_mortality",     # all deaths, all causes
+  "all_cause_dementia",      # F01-F03
+  "parkinson",               # G20
+  "breast_cancer",           # C50
+  "bladder_cancer",          # C67
+  "colon_cancer",            # C18
+  "endometrial_cancer",      # C54
+  "esophageal_cancer",       # C15
+  "gastric_cardia_cancer",   # C16.0
+  "head_and_neck_cancer",    # C00-C14, C30-C32
+  "liver_cancer",            # C22
+  "lung_cancer",             # C34
+  "myeloid_leukemia",        # C92
+  "rectum_cancer",           # C20
+  "coronary_heart_disease",  # I20-I25
+  "stroke",                  # I60-I66
+  "depression",              # F32-F33
+  "diabetes",                # type 2
+  "copd"
+)
+
+# SILO/MITO naming used by SM and SM_prev
+keep_causes_silo <- c(setdiff(keep_causes, "head_and_neck_cancer"),
+                      "head_neck_cancer")
+
+# Report what is kept and dropped, and warn rather than silently writing a
+# file that is missing a disease. Absence is expected for some cause x
+# measure combinations (all-cause mortality has no prevalence; depression
+# and Parkinson's have no cancer-registry incidence), so the check is run
+# per measure where a measure column exists.
+check_causes <- function(d, wanted, label) {
+  present <- unique(as.character(d$cause))
+  missing <- setdiff(wanted, present)
+  extra   <- setdiff(present, wanted)
+  message(label, ": ", length(intersect(wanted, present)), "/",
+          length(wanted), " requested causes present, ",
+          length(extra), " dropped")
+  if (length(extra))
+    message("   dropped : ", paste(sort(extra), collapse = ", "))
+  if (length(missing))
+    warning(label, " is missing requested cause(s): ",
+            paste(sort(missing), collapse = ", "), call. = FALSE)
+  invisible(missing)
+}
+
+check_causes(data_melbourne, keep_causes, "data_melbourne")
+
+data_melbourne %>%
+  filter(cause %in% keep_causes) %>%
+  count(measure, cause) %>%
+  print(n = Inf)
+
+```
+
+```{r}
+
+write_csv(data_melbourne %>% filter(cause %in% keep_causes),
+          file = here("melbourne/preprocessing/health/processed/data_melbourne.csv"))
 
 
-# combined output file for mortality and incidence
-mort_inc_melbourne <- data_melbourne %>%
-  filter(measure %in% c("deaths", "incidence")) %>%
-  filter(!is.na(rate)) %>%  # several non-modelled cancers do not have rates for incidence
-  mutate(location_code = case_when(
-    !is.na(sa2_code) & !is.na(educ) & !is.na(socio) ~ 
-      paste(as.character(sa2_code), educ, sep = "_"),  # don't need socio if have SA2
-    !is.na(sa2_code) & !is.na(educ)  ~ paste(as.character(sa2_code), educ, sep = "_"),
-    !is.na(sa2_code) & !is.na(socio) ~ as.character(sa2_code),  # don't need socio if have SA2
-    !is.na(educ) & !is.na(socio)     ~ paste(educ, socio, sep = "_"),
-    !is.na(sa2_code)                 ~ as.character(sa2_code),
-    !is.na(socio)                    ~ as.character(socio),
-    !is.na(educ)                     ~ educ,
-    TRUE                             ~ NA
-  ),
-  location_type = case_when(
-    !is.na(sa2_code) & !is.na(educ) & !is.na(socio) ~ "SA2_educ",  # don't need socio if have SA2
-    !is.na(sa2_code) & !is.na(educ)  ~ "SA2_educ",
-    !is.na(sa2_code) & !is.na(socio) ~ "SA2",  # don't need socio if have SA2
-    !is.na(educ) & !is.na(socio)     ~ "educ_socio",
-    !is.na(sa2_code)                 ~ "SA2",
-    !is.na(socio)                    ~ "socio",
-    !is.na(educ)                     ~ "educ",
-    TRUE                             ~ NA
-  )) %>%
-  mutate(sex = tolower(sex)) %>%
-  dplyr::select(age, sex, location_code, cause, rate, measure, location_type)
+# ---------------------------------------------------------------------------
+# Reusable SA2 <-> IRSD quintile lookup.
+# Maps every Greater Melbourne SA2 to its NATIONAL IRSD quintile
+# (irsd_quintile_nat, 1 = most disadvantaged), because that is the grouping
+# the AIHW relative risks and the Cancer Atlas SIRs are defined on. The 4
+# unpopulated industrial SA2s have no IRSD score and fall back to quintile 3.
+#
+# CHANGED: was irsd_quintile_mel, a re-ranking of the 309 Melbourne SA2s
+# against each other. That grouping disagrees with the national one for 175
+# of 309 SA2s, so most of Melbourne was being assigned a rate from the wrong
+# quintile - e.g. an SA2 that is nationally quintile 5 received the quintile 3
+# rate. Because Melbourne skews advantaged (national quintile counts
+# 35/34/55/88/93 vs the forced 62/62/61/60/60 of a local re-rank), the effect
+# was to push genuinely advantaged SA2s down into more deprived quintiles.
+# ---------------------------------------------------------------------------
+sa2_quintile <- tibble(sa2_code = unique(SA2_Melb$SA2_MAINCODE_2016)) %>%
+  left_join(SA2_IRSD %>% dplyr::select(sa2_code, irsd_quintile_nat),
+            by = "sa2_code") %>%
+  mutate(irsd_quintile_nat = ifelse(is.na(irsd_quintile_nat), 3L, irsd_quintile_nat))
 
-write_csv(mort_inc_melbourne, 
-          file = here("melbourne/health/processed/health_transitions_melbourne_raw.csv"))
+# The lookup must reproduce the `socio` column carried through
+# data_melbourne; if it does not, the RR join and the SA2 expansion are keyed
+# on different groupings and every IRSD disease rate is misassigned.
+# (SA2_SES is built further below, so the check uses data_melbourne directly.)
+q_check <- data_melbourne %>%
+  dplyr::select(sa2_code, socio) %>%
+  filter(!is.na(sa2_code), !is.na(socio), socio > 0) %>%
+  distinct() %>%
+  inner_join(sa2_quintile, by = "sa2_code")
+message("sa2_quintile vs data_melbourne socio: ",
+        round(100 * mean(q_check$socio == q_check$irsd_quintile_nat), 1),
+        "% agreement across ", nrow(q_check), " SA2s")
+stopifnot(all(q_check$socio == q_check$irsd_quintile_nat))
 
-# output file for prevalence
-prev_melbourne <- data_melbourne %>%
-  filter(measure == "prevalence") %>% 
-  left_join(SA2_Melb, by = c("sa2_code"= "SA2_5DIGITCODE_2016")) %>%
-  dplyr::select(-sa2_code) %>%
-  rename(sa2_code = SA2_MAINCODE_2016) %>%
-  mutate(location_code = case_when(
-    !is.na(sa2_code) & !is.na(educ) & !is.na(socio) ~ 
-      paste(as.character(sa2_code), educ, sep = "_"),  # don't need socio if have SA2
-    !is.na(sa2_code) & !is.na(educ)  ~ paste(as.character(sa2_code), educ, sep = "_"),
-    !is.na(sa2_code) & !is.na(socio) ~ as.character(sa2_code),  # don't need socio if have SA2
-    !is.na(educ) & !is.na(socio)     ~ paste(educ, socio, sep = "_"),
-    !is.na(sa2_code)                 ~ as.character(sa2_code),
-    !is.na(socio)                    ~ as.character(socio),
-    !is.na(educ)                     ~ educ,
-    TRUE                             ~ NA
-  ),
-  location_type = case_when(
-    !is.na(sa2_code) & !is.na(educ) & !is.na(socio) ~ "SA2_educ",  # don't need socio if have SA2
-    !is.na(sa2_code) & !is.na(educ)  ~ "SA2_educ",
-    !is.na(sa2_code) & !is.na(socio) ~ "SA2",  # don't need socio if have SA2
-    !is.na(educ) & !is.na(socio)     ~ "educ_socio",
-    !is.na(sa2_code)                 ~ "SA2",
-    !is.na(socio)                    ~ "socio",
-    !is.na(educ)                     ~ "educ",
-    TRUE                             ~ NA
-  )) %>%
-  mutate(sex = case_when(
-    sex == "Male" ~ 1,
-    sex == "Female" ~ 2
-  )) %>%
-  dplyr::select(age, sex, location_code, cause, rate, measure, location_type)
+# ---------------------------------------------------------------------------
+# RAW transitions output: all-cause mortality + disease incidence, all at SA2.
+# Columns: age, sex, SA2_MAIN16, educ, cause, rate, measure.
+#   - mortality  : disaggregated by SA2 AND education (educ = low/medium/high,
+#                  so three rows per SA2)
+#   - cancers    : by SA2 (educ = NA)
+#   - IRSD diseases (coronary_heart_disease, diabetes, copd, dementia, stroke):
+#                  quintile rates expanded to every SA2 in that IRSD quintile
+#                  (educ = NA)
+#   - depression : no disaggregation available, same rate replicated to every
+#                  SA2 (educ = NA)
+# Education is left blank (NA) wherever it does not apply, as requested.
+# ---------------------------------------------------------------------------
+mort_inc_base <- data_melbourne %>%
+  filter(measure %in% c("deaths", "incidence"), !is.na(rate)) %>%
+  mutate(sex = tolower(sex))
 
-write_csv(prev_melbourne, 
-          file = here("melbourne/health/processed/health_transitions_melbourne_prevalence.csv"))
+# (a) already at SA2 level: deaths (carry educ) and cancers (educ = NA)
+mort_inc_sa2 <- mort_inc_base %>%
+  filter(!is.na(sa2_code)) %>%
+  dplyr::select(age, sex, SA2_MAIN16 = sa2_code, educ, cause, rate, measure)
+
+# (b) IRSD diseases: expand quintile rate to all SA2s in that IRSD quintile
+mort_inc_irsd <- mort_inc_base %>%
+  filter(is.na(sa2_code), !is.na(socio)) %>%
+  dplyr::select(age, sex, socio, cause, rate, measure) %>%
+  left_join(sa2_quintile, by = c("socio" = "irsd_quintile_nat"),
+            relationship = "many-to-many") %>%
+  mutate(educ = NA_character_) %>%
+  dplyr::select(age, sex, SA2_MAIN16 = sa2_code, educ, cause, rate, measure)
+
+# (c) depression: replicate the single rate to every SA2
+mort_inc_depr <- mort_inc_base %>%
+  filter(is.na(sa2_code), is.na(socio)) %>%
+  dplyr::select(age, sex, cause, rate, measure) %>%
+  tidyr::crossing(SA2_MAIN16 = sa2_quintile$sa2_code) %>%
+  mutate(educ = NA_character_) %>%
+  dplyr::select(age, sex, SA2_MAIN16, educ, cause, rate, measure)
+
+mort_inc_melbourne <- bind_rows(mort_inc_sa2, mort_inc_irsd, mort_inc_depr) %>%
+  filter(cause %in% keep_causes) %>%
+  arrange(measure, cause, SA2_MAIN16, sex, age)
+
+## This is the data to then calibrate; includes mortality and incidence
+write_csv(mort_inc_melbourne,
+          file = here("melbourne/preprocessing/health/processed/health_transitions_melbourne_raw.csv"))
+
+# ---------------------------------------------------------------------------
+# PREVALENCE output: baseline disease prevalence, all at SA2.
+# Columns: age, sex, SA2_MAIN16, cause, rate, measure.
+# Prevalence is not education-disaggregated, so there is no educ column.
+#   - cancers    : 5-digit Atlas SA2 codes converted to 9-digit SA2_MAIN16
+#   - IRSD diseases: quintile rates expanded to every SA2 in that IRSD quintile
+#   - depression : same rate replicated to every SA2
+# ---------------------------------------------------------------------------
+prev_base <- data_melbourne %>%
+  filter(measure == "prevalence", !is.na(rate)) %>%
+  mutate(sex = case_when(sex == "Male" ~ 1, sex == "Female" ~ 2))
+
+# (a) cancers: convert 5-digit Atlas SA2 code -> 9-digit SA2_MAIN16
+prev_sa2 <- prev_base %>%
+  filter(!is.na(sa2_code)) %>%
+  left_join(SA2_Melb, by = c("sa2_code" = "SA2_5DIGITCODE_2016")) %>%
+  dplyr::select(age, sex, SA2_MAIN16 = SA2_MAINCODE_2016, cause, rate, measure) %>%
+  filter(!is.na(SA2_MAIN16))
+
+# (b) IRSD diseases: expand quintile rate to all SA2s in that IRSD quintile
+prev_irsd <- prev_base %>%
+  filter(is.na(sa2_code), !is.na(socio)) %>%
+  dplyr::select(age, sex, socio, cause, rate, measure) %>%
+  left_join(sa2_quintile, by = c("socio" = "irsd_quintile_nat"),
+            relationship = "many-to-many") %>%
+  dplyr::select(age, sex, SA2_MAIN16 = sa2_code, cause, rate, measure)
+
+# (c) depression: replicate the single rate to every SA2
+prev_depr <- prev_base %>%
+  filter(is.na(sa2_code), is.na(socio)) %>%
+  dplyr::select(age, sex, cause, rate, measure) %>%
+  tidyr::crossing(SA2_MAIN16 = sa2_quintile$sa2_code)
+
+prev_melbourne <- bind_rows(prev_sa2, prev_irsd, prev_depr) %>%
+  filter(cause %in% keep_causes) %>%
+  arrange(cause, SA2_MAIN16, sex, age)
+
+write_csv(prev_melbourne,
+          file = here("melbourne/preprocessing/health/processed/health_transitions_melbourne_prevalence.csv"))
 
 ```
 
 # Combine incidence and mortality as required for SILO/MITO
 
 SILO/MITO code requires all-cause mortality and disease incidence,
-disaggregated by age, sex and SA2 (and no other disaggregation),
-probability (and not rate), for age 0 to 100.
+disaggregated by age, sex, education and SA2 (and no other
+disaggregation), probability (and not rate), for age 0 to 100.
 
 Combine to meet these requirements, and save
 
 ```{r}
 
-# mortality - use 'deaths_age_sa2', which is deaths before disaggregation
-SM_mort <- deaths_age_sa2 %>%
-  
-  # the 'rates' are derived from qx ("the proportion of persons dying between 
-  # exact age x and exact age x+1"), so treat as a probability (same as above)
-  mutate(prob = rate1000 / 1000, # note 'rate' was per 1000 people
-         sex = case_when(
+# mortality - use 'mort_disagg', which is deaths disaggregated by education
+# (low/medium/high) as well as age, sex and SA2. 'prob' is already computed in
+# the mort_disagg block, so there is no need to recompute it from rate here.
+SM_mort <- mort_disagg %>%
+  mutate(sex = case_when(
            sex == "Male" ~ 1,
            sex == "Female" ~ 2
          ),
          cause = "all_cause_mortality",
+         # education coded numerically: low = 1, medium = 2, high = 3
+         educ = case_when(
+           educ == "low"    ~ 1,
+           educ == "medium" ~ 2,
+           educ == "high"   ~ 3
+         ),
          sa2_code = as.numeric(sa2_code)) %>%
-  dplyr::select(SA2_MAIN16 = sa2_code, age, sex, cause, prob)
+  dplyr::select(SA2_MAIN16 = sa2_code, age, sex, educ, cause, prob)
 
 # incidence - use data_melbourne
 SM_inc_base <- data_melbourne %>%
@@ -2980,7 +3434,7 @@ SA2_SES <- data_melbourne %>%
   # backwards-compatibility) and the ABS-based IRSD decile and Melbourne-local decile
   left_join(SA2_IRSD %>%
               dplyr::select(sa2_code, irsd_decile_nat, irsd_decile_mel,
-                            irsd_quintile_mel),
+                            irsd_quintile_mel, irsd_quintile_nat),
             by = "sa2_code")
 
 missing_SES <- SA2_SES %>%
@@ -3028,26 +3482,31 @@ SM_inc_depression <- SM_inc_age %>%
 
 # combine and adjust causes to match SILO/MITO expected names (see
 # silo/extensions/health/src/main/java/de/tum/bgu/msm/health/disease/Diseases.java)
+# Note: SM_mort carries an 'educ' column (1/2/3); the incidence frames do not.
+# bind_rows fills the missing 'educ' with NA for all incidence rows, so
+# non-mortality causes correctly have no education level.
 SM <-  bind_rows(SM_mort, SM_inc_cancer, SM_inc_non_cancer, SM_inc_depression) %>%
-  dplyr::select(SA2_MAIN16, age, sex, cause, prob) %>%
+  dplyr::select(SA2_MAIN16, age, sex, educ, cause, prob) %>%
   mutate(cause = case_when(
     cause == "all_cancers"          ~ "all_cause_cancer",
     cause == "head_and_neck_cancer" ~ "head_neck_cancer",
     TRUE                           ~ cause
-  ))
+  )) %>%
+  filter(cause %in% keep_causes_silo)
 
 # write output
 write_csv(SM, 
-          file = here("melbourne/health/processed/health_transitions_melbourne.csv"))
+          file = here("melbourne/preprocessing/health/processed/health_transitions_melbourne.csv"))
 
 ```
 
 ## Prevalence: SA2-level output for baseline disease assignment
 
-Analogous to the `SM` incidence output above, but using **prevalence** probabilities.
-This is used by `assign_prevalence_Melbourne.R` to assign baseline disease status to the
-synthetic population. Using incidence rates for this purpose would massively undercount
-chronic diseases (annual incidence << period prevalence for COPD, diabetes, etc.).
+Analogous to the `SM` incidence output above, but using **prevalence**
+probabilities. This is used by `assign_prevalence_Melbourne.R` to assign
+baseline disease status to the synthetic population. Using incidence
+rates for this purpose would massively undercount chronic diseases
+(annual incidence \<\< period prevalence for COPD, diabetes, etc.).
 
 ```{r}
 
@@ -3061,16 +3520,18 @@ SM_prev_cancer <- cancer_prevalence_area %>%
   filter(!is.na(SA2_MAIN16))
 
 # --- CVD/diabetes/COPD/dementia/stroke: map socio quintile → SA2 via SA2_SES ---
-# Uses `irsd_quintile_mel` (Melbourne-local IRSD quintile derived from SA2_IRSD) so
-# that the quintile assignment is based on the actual ABS IRSD score rather than
-# the coarse `socio` column inherited from the disease-rate data.
-# The 4 industrial SA2s (no IRSD data) fall back to middle quintile 3.
+# Uses the NATIONAL IRSD quintile, which is the grouping the AIHW relative
+# risks are defined on and is identical to the `socio` column inherited from
+# the disease-rate data. The 4 industrial SA2s (no IRSD) fall back to 3.
+#
+# CHANGED: was irsd_quintile_mel, which re-ranks Melbourne SA2s against each
+# other and agrees with the national quintile for only 42.6% of SA2s.
 SM_prev_non_cancer <- cvd_dem_dia_copd_prev %>%
   filter(!is.na(socio)) %>%
   mutate(sex = case_when(sex == "Male" ~ 1, sex == "Female" ~ 2)) %>%
   dplyr::select(socio, cause, age, sex, prob) %>%
   full_join(
-    SA2_SES %>% mutate(socio = ifelse(is.na(irsd_quintile_mel), 3, irsd_quintile_mel)) %>%
+    SA2_SES %>% mutate(socio = ifelse(is.na(irsd_quintile_nat), 3, irsd_quintile_nat)) %>%
       dplyr::select(sa2_code, socio),
     by = "socio", relationship = "many-to-many"
   ) %>%
@@ -3088,21 +3549,20 @@ SM_prev_depression <- depression_prevalence %>%
   unnest(SA2_MAIN16) %>%
   ungroup()
 
-# --- Parkinson's: no SES disaggregation; same probability for all SA2s ---
-SM_prev_parkinson <- parkinson_prevalence %>%
-  mutate(sex = case_when(sex == "Female" ~ 2, sex == "Male" ~ 1),
-         cause = "parkinson") %>%
-  dplyr::select(age = ageyr, sex, cause, prob) %>%
-  rowwise() %>%
-  mutate(SA2_MAIN16 = list(SA2_SES$sa2_code)) %>%
-  unnest(SA2_MAIN16) %>%
-  ungroup()
+# # --- Parkinson's: no SES disaggregation; same probability for all SA2s --- Belen 17/08/2026 assumed same deprivation gradient as dementia
+# SM_prev_parkinson <- parkinson_prevalence %>%
+#   mutate(sex = case_when(sex == "Female" ~ 2, sex == "Male" ~ 1),
+#          cause = "parkinson") %>%
+#   dplyr::select(age = ageyr, sex, cause, prob) %>%
+#   rowwise() %>%
+#   mutate(SA2_MAIN16 = list(SA2_SES$sa2_code)) %>%
+#   unnest(SA2_MAIN16) %>%
+#   ungroup()
 
 # --- Combine and standardise cause names to lowercase snake_case ---
 # Each component block keeps its original cause names; standardisation is done
 # here so the output matches the disease_cols list in assign_prevalence_Melbourne.R.
-SM_prev <- bind_rows(SM_prev_cancer, SM_prev_non_cancer, SM_prev_depression,
-                     SM_prev_parkinson) %>%
+SM_prev <- bind_rows(SM_prev_cancer, SM_prev_non_cancer, SM_prev_depression) %>%
   dplyr::select(SA2_MAIN16, age, sex, cause, prob) %>%
   mutate(
     cause = tolower(cause),
@@ -3117,19 +3577,637 @@ SM_prev <- bind_rows(SM_prev_cancer, SM_prev_non_cancer, SM_prev_depression,
       TRUE                                              ~ cause
     )
   ) %>%
-  filter(!is.na(SA2_MAIN16), !is.na(prob))
+  filter(!is.na(SA2_MAIN16), !is.na(prob)) %>%
+  filter(cause %in% keep_causes_silo)
 
-cat("SM_prev: rows =", nrow(SM_prev), "| unique causes =", n_distinct(SM_prev$cause), "\n")
-cat("Causes present:\n")
-print(sort(unique(SM_prev$cause)))
 
 # write prevalence output for use in assign_prevalence_Melbourne.R
 write_csv(SM_prev,
-          file = here("melbourne/health/processed/health_transitions_melbourne_prevalence_SA2.csv"))
+          file = here("melbourne/preprocessing/health/processed/health_transitions_melbourne_prevalence_SA2.csv"))
 
 ```
 
-# Trends
+# Validation
+
+Two kinds of check are run below, and it is worth keeping them apart.
+
+**Internal (consistency) checks** verify that a transformation did what
+it was supposed to do. Several are true by construction — the
+socioeconomic and education disaggregations are normalised so that the
+weighted mean returns the input rate — so passing tells us the code is
+right, not that the model is right. They fail loudly when a join
+duplicates rows, a weight vector is misaligned, or a rate and a
+probability describe different quantities.
+
+**External checks** compare the pipeline's output against a source that
+was not used to build it, or against an input at a stage where the
+pipeline is not constrained to reproduce it. These can genuinely
+disconfirm the model. The interpolation check (V1) and the cancer SIR
+round-trip (V4b) are the two that have real diagnostic power here,
+because neither transformation is mean-preserving by design.
+
+```{r validation-setup}
+
+# --- Key harmonisation ----------------------------------------------------
+# sa2_code arrives with three different types across this document:
+#   `sa2`      read_csv(col_types = "cccccccccccd")  -> character
+#   `SA2_Melb` read.csv(), no col types              -> integer
+#   `mort_disagg` / `data_melbourne`                 -> double
+#     (standardise() does `sa2_code = as.numeric(sa2_code)`)
+# dplyr refuses to join across these, so every frame used in this section
+# is normalised to character first. formatC(format = "d") is used rather
+# than as.character() so a double never renders in scientific notation.
+sa2_chr <- function(x) {
+  out <- if (is.numeric(x)) formatC(x, format = "d") else as.character(x)
+  out[is.na(x)] <- NA_character_
+  trimws(out)
+}
+
+# sex is a factor in victoria_lifetable / mort_disagg but character in
+# educarea and pop_SA2; harmonise that too.
+sex_chr <- function(x) {
+  x <- as.character(x)
+  case_when(x %in% c("Male",   "Males",   "male",   "MALE",   "1") ~ "Male",
+            x %in% c("Female", "Females", "female", "FEMALE", "2") ~ "Female",
+            .default = x)
+}
+
+# Expected number of Greater Melbourne SA2s. Defined here rather than in V6
+# because V4c uses it and runs first.
+n_sa2_expected <- n_distinct(sa2_chr(SA2_Melb$SA2_MAINCODE_2016))
+
+# Population weights by SA2, single year of age and sex, used throughout
+# this section to aggregate small-area rates back to age/sex.
+# pop_SA2 is keyed on SA2 *name*; map to the 9-digit code via the ABS
+# geography file so the join to the outputs is on code, not name.
+pop_wt <- pop_SA2 %>%
+  mutate(sex = sex_chr(sex),
+         age = as.numeric(age)) %>%
+  filter(!is.na(population), !is.na(age)) %>%
+  inner_join(sa2 %>%
+               filter(GCCSA_NAME_2016 == "Greater Melbourne") %>%
+               dplyr::select(sa2_name = SA2_NAME_2016,
+                             sa2_code = SA2_MAINCODE_2016) %>%
+               mutate(sa2_code = sa2_chr(sa2_code)),
+             by = "sa2_name") %>%
+  group_by(sa2_code, age, sex) %>%
+  summarise(population = sum(as.numeric(population), na.rm = TRUE),
+            .groups = "drop")
+
+message("pop_wt: ", n_distinct(pop_wt$sa2_code), " SA2s, ages ",
+        min(pop_wt$age), "-", max(pop_wt$age), ", total population ",
+        format(sum(pop_wt$population), big.mark = ","))
+
+# Any Melbourne SA2 that failed to match by name would silently drop out
+# of every weighted comparison below, so name it here. character(0) is a
+# pass; anything else is an SA2 whose ABS name differs from pop_SA2's.
+setdiff(sa2_chr(SA2_Melb$SA2_MAINCODE_2016), unique(pop_wt$sa2_code))
+
+# --- Type-normalised copies of the frames joined below --------------------
+# The pipeline objects themselves are left untouched.
+mort_disagg_v <- mort_disagg %>%
+  mutate(sa2_code = sa2_chr(sa2_code), sex = sex_chr(sex))
+
+educarea_v <- educarea %>%
+  mutate(sa2_code = sa2_chr(sa2_code), sex = sex_chr(sex)) %>%
+  pivot_longer(c(low, medium, high), names_to = "educ", values_to = "p_educ")
+
+deaths_age_sa2_v <- deaths_age_sa2 %>%
+  mutate(sa2_code = sa2_chr(sa2_code), sex = sex_chr(sex))
+
+mel_deaths_v <- melbourne_sa2_deaths %>%
+  mutate(sa2_code = sa2_chr(sa2_code))
+
+mort_inc_mel_v <- mort_inc_melbourne %>%
+  mutate(SA2_MAIN16 = sa2_chr(SA2_MAIN16), sex = sex_chr(sex))
+
+# mort_disagg carries three education rows per SA2 x age x sex. Collapsing
+# it back over education requires the education shares as weights, NOT a
+# plain mean over the three rows - the shares are far from equal (roughly
+# 46/31/23 low/medium/high at 25-44, 26/56/18 at 65-84), so an unweighted
+# mean would overstate the low-education contribution at younger ages.
+# This frame carries the combined weight used by V3c and V5.
+mort_disagg_wt <- mort_disagg_v %>%
+  mutate(agegroup = cut(age, c(0, 25, 45, 65, 85, Inf),
+                        right = FALSE, include.lowest = TRUE)) %>%
+  left_join(educarea_v, by = c("sa2_code", "sex", "agegroup", "educ")) %>%
+  left_join(pop_wt,     by = c("sa2_code", "age", "sex")) %>%
+  mutate(w = p_educ * population)
+
+# If this fails, print the unmatched keys rather than guessing:
+#   mort_disagg_wt %>% filter(is.na(p_educ)) %>% count(sa2_code, sex, agegroup)
+stopifnot(!anyNA(mort_disagg_wt$p_educ))
+
+rel_summary <- function(x, y, label) {
+  ok <- is.finite(x) & is.finite(y) & y != 0
+  r  <- x[ok] / y[ok]
+  tibble(check       = label,
+         n           = sum(ok),
+         median_ratio = median(r),
+         mean_ratio   = mean(r),
+         p05          = quantile(r, 0.05),
+         p95          = quantile(r, 0.95),
+         max_abs_pct  = 100 * max(abs(r - 1)))
+}
+
+```
+
+## V1. External: does interpolation preserve the source GBD band means?
+
+`disagg_smooth_spline()` fits a smooth single-year curve through the
+5-year GBD band values, but it does **not** constrain the within-band
+mean of the fitted curve to equal the band value it was fitted to. The
+step function `rate_1` is constant within a band, so its within-band mean
+*is* the source value by construction; comparing the two therefore
+measures the interpolation bias directly against the GBD input.
+
+This matters because `val_interpolated` is what flows into
+`cvd_dem_dia_copd_inc`, `prev_agesex_all`, `depression_incidence` and
+everything built on them. The equivalent check on the Manchester
+pipeline found rates inflated by up to a factor of two at young ages and
+deflated by around 10% at the top of the age range — one-directional, and
+larger than the PIF calibration applied downstream.
+
+```{r validation-interpolation}
+
+band_check <- gbdpyr_interp %>%
+  filter(!is.na(rate_1), !is.na(val_interpolated)) %>%
+  group_by(measure, year, sex, cause, agegroup, from_age) %>%
+  summarise(mu_interp = mean(val_interpolated, na.rm = TRUE),
+            mu_step   = mean(rate_1,           na.rm = TRUE),
+            .groups   = "drop") %>%
+  filter(mu_step > 0) %>%
+  mutate(ratio = mu_interp / mu_step)
+
+# Bias by age band, pooled over causes and sexes
+band_bias <- band_check %>%
+  group_by(measure, agegroup, from_age) %>%
+  summarise(n_cells      = n(),
+            median_ratio = median(ratio),
+            p05          = quantile(ratio, 0.05),
+            p95          = quantile(ratio, 0.95),
+            .groups      = "drop") %>%
+  arrange(measure, from_age)
+
+print(band_bias, n = Inf)
+
+# The causes where the bias is worst, since these drive the model output
+band_check %>%
+  group_by(measure, cause) %>%
+  summarise(worst_ratio = ratio[which.max(abs(ratio - 1))],
+            worst_band  = agegroup[which.max(abs(ratio - 1))],
+            .groups     = "drop") %>%
+  arrange(desc(abs(worst_ratio - 1))) %>%
+  head(15) %>%
+  print()
+
+ggplot(band_bias, aes(x = from_age, y = median_ratio, colour = measure)) +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  geom_ribbon(aes(ymin = p05, ymax = p95, fill = measure),
+              alpha = 0.15, colour = NA) +
+  geom_line(lwd = 1) +
+  scale_x_continuous(breaks = seq(0, 95, 10)) +
+  labs(x = "Age band (lower bound)",
+       y = "Interpolated band mean / source band value",
+       title = "V1. Interpolation bias against source GBD 5-year bands") +
+  theme_bw()
+
+```
+
+If `median_ratio` departs materially from 1 the interpolation is not
+mean-preserving and the single-year rates are biased relative to GBD.
+The rescale used is the same one applied in the Manchester pipeline:
+within each `measure x year x sex x cause x band` cell it multiplies the
+fitted curve by `mean(rate_1) / mean(val_interpolated)`, restoring the
+band mean while leaving the smooth single-year shape intact.
+
+The rescale **is now applied at source**, immediately after
+`gbdpyr_interp` is joined to `gbdpyrd5` near the top of this document,
+so that every consumer (`gbdpyr`, `incyr`, `prev_agesex_all`, both SES
+disaggregations and all written outputs) sees the corrected values.
+V1 is therefore a regression test: `median_ratio` should be 1 for every
+band with a non-zero source value, and the ribbon should collapse onto
+the dashed line.
+
+
+## V2. Internal: mean preservation in the socioeconomic disaggregation
+
+`cvd_dem_dia_copd_inc` and `cvd_dem_dia_copd_prev` set
+`rate_soc = rate * rr_socio / sum(p_socio * rr_socio)`, where `p_socio` is
+now the observed population share of each quintile rather than a constant
+`1/5`. The **population-weighted** mean over the five quintiles must
+therefore return the age/sex input rate exactly. A failure here means the
+quintile join has duplicated or dropped rows, or that `rr_socio` is
+misaligned with `cause`/`sex`.
+
+Both frames are later overwritten by their "Clean and save data" chunks,
+which rename `rate_soc` to `rate` and drop the original age/sex average,
+so the comparison is made against the upstream age/sex frames
+(`inc_cvd_dem_dia_copd_agesex`, `prev_cvd_dem_dia_copd_agesex`) rather
+than against a second column of the same frame.
+
+```{r validation-ses-meanpreservation}
+
+# NOTE on where the input rate comes from.
+# The "Clean and save data" chunks overwrite both frames with
+#   select(socio, cause, age, sex, prob, rate = rate_soc)
+# (lines ~1675 and ~2244). By the time this section runs, `rate_soc` no
+# longer exists and `rate` IS the disaggregated rate - the original age/sex
+# average has been dropped. The comparison therefore has to be made against
+# the upstream age/sex frames, which survive untouched:
+#   incidence  -> inc_cvd_dem_dia_copd_agesex   (GBD cause labels)
+#   prevalence -> prev_cvd_dem_dia_copd_agesex  (renamed cause labels)
+# This is a better test than the original anyway: it compares against a
+# separate object rather than two columns of the same frame.
+
+ses_check <- function(disagg, agesex, label) {
+  out <- disagg %>%
+    mutate(sex = sex_chr(sex), cause = as.character(cause)) %>%
+    group_by(cause, age, sex) %>%
+    summarise(rate_out = mean(rate, na.rm = TRUE),
+              n_socio  = n(),
+              .groups  = "drop") %>%
+    inner_join(agesex %>%
+                 mutate(sex = sex_chr(sex), cause = as.character(cause)) %>%
+                 dplyr::select(cause, age, sex, rate_in = rate),
+               by = c("cause", "age", "sex")) %>%
+    mutate(measure = label, ratio = rate_out / rate_in)
+
+  # an inner_join silently drops anything whose cause label does not match,
+  # which would make this check pass by testing nothing
+  lost <- setdiff(unique(as.character(disagg$cause)), unique(out$cause))
+  if (length(lost))
+    warning(label, ": no age/sex match for cause(s) ",
+            paste(lost, collapse = ", "), call. = FALSE)
+  out
+}
+
+ses_mp <- bind_rows(
+  ses_check(cvd_dem_dia_copd_inc,  inc_cvd_dem_dia_copd_agesex,  "incidence"),
+  ses_check(cvd_dem_dia_copd_prev, prev_cvd_dem_dia_copd_agesex, "prevalence")
+)
+
+# every cause x age x sex cell must carry exactly 5 quintiles
+stopifnot(all(ses_mp$n_socio == 5))
+
+ses_mp %>%
+  filter(rate_in > 0) %>%
+  group_by(measure, cause) %>%
+  summarise(n = n(),
+            max_abs_pct_dev = 100 * max(abs(ratio - 1)),
+            .groups = "drop") %>%
+  arrange(desc(max_abs_pct_dev)) %>%
+  print(n = Inf)
+
+dev <- ses_mp %>% filter(rate_in > 0) %>% pull(ratio)
+if (max(abs(dev - 1)) > 1e-8)
+  warning("SES disaggregation is not mean-preserving; max deviation ",
+          signif(100 * max(abs(dev - 1)), 3), "%", call. = FALSE)
+
+```
+
+## V3. Internal: reconstruction of the mortality inputs
+
+Three nested checks, from the innermost transformation outwards.
+
+**V3a — education.** `disag_educ = rr_educ / sum(p_educ * rr_educ)`, so
+`sum_e p_educ * rate_e` must return the area/age/sex rate exactly. This
+now uses the age- and sex-specific education composition, so `educarea`
+is rejoined on all three keys.
+
+**V3b — area.** The population-weighted mean of `RR` over Greater
+Melbourne is *not* expected to be 1: `stdrate_ave` is the Victoria-wide
+average, so this quantity is Melbourne's all-cause mortality relative to
+the state. A value slightly below 1 is the expected result and is itself
+a substantive check.
+
+**V3c — full round trip.** Aggregating `mort_disagg` back over education
+and area with population weights should return the Victoria life-table
+rate scaled by V3b's factor.
+
+```{r validation-mortality-reconstruction}
+
+# --- V3a: education mean preservation -------------------------------------
+mort_recon <- mort_disagg_v %>%
+  mutate(agegroup = cut(age, c(0, 25, 45, 65, 85, Inf),
+                        right = FALSE, include.lowest = TRUE)) %>%
+  left_join(educarea_v, by = c("sa2_code", "sex", "agegroup", "educ")) %>%
+  left_join(deaths_age_sa2_v %>%
+              dplyr::select(age, sex, sa2_code, rate_area = rate1000),
+            by = c("age", "sex", "sa2_code")) %>%
+  group_by(age, sex, sa2_code) %>%
+  summarise(p_total     = sum(p_educ),
+            rate_recon  = sum(p_educ * rate),
+            rate_area   = first(rate_area),
+            .groups     = "drop") %>%
+  filter(rate_area > 0) %>%
+  mutate(ratio = rate_recon / rate_area)
+
+stopifnot(all(abs(mort_recon$p_total - 1) < 1e-8))
+
+# Note: rate is the hazard -log(1-p)*1000 while rate_area is the qx-based
+# rate, so the two differ by the log transform. Compare within ages 25-84
+# where the education split applies, and expect a small positive offset
+# that grows with the death rate.
+mort_recon %>%
+  mutate(band = cut(age, c(0, 25, 45, 65, 85, Inf), right = FALSE)) %>%
+  group_by(band) %>%
+  summarise(n = n(),
+            median_ratio = median(ratio),
+            p05 = quantile(ratio, 0.05),
+            p95 = quantile(ratio, 0.95),
+            .groups = "drop") %>%
+  print()
+
+# --- V3b: Melbourne relative to Victoria ----------------------------------
+mel_rr <- mel_deaths_v %>%
+  filter(!is.na(RR), !is.na(pop), pop > 0) %>%
+  summarise(rr_pop_weighted = weighted.mean(RR, pop),
+            rr_unweighted   = mean(RR),
+            n_sa2           = n())
+print(mel_rr)
+
+# --- V3c: full round trip to the Victoria life table ----------------------
+lt_recon <- mort_disagg_wt %>%
+  filter(!is.na(w), w > 0) %>%
+  group_by(age, sex) %>%
+  summarise(rate_model = weighted.mean(prob * 1000, w),
+            .groups    = "drop") %>%
+  inner_join(victoria_lifetable %>%
+               mutate(sex = sex_chr(sex)) %>%
+               dplyr::select(age, sex, rate_lt = rate1000),
+             by = c("age", "sex")) %>%
+  mutate(ratio = rate_model / rate_lt)
+
+print(rel_summary(lt_recon$rate_model, lt_recon$rate_lt,
+                  "V3c mort_disagg vs Victoria life table"))
+
+ggplot(lt_recon, aes(x = age, y = ratio, colour = sex)) +
+  geom_hline(yintercept = mel_rr$rr_pop_weighted, linetype = "dashed") +
+  geom_line(lwd = 1) +
+  labs(x = "Age", y = "Modelled / life-table rate",
+       title = "V3c. Melbourne aggregate vs Victoria life table",
+       subtitle = "dashed line = population-weighted mean area RR (V3b)") +
+  theme_bw()
+
+```
+
+## V4. External: SA2 outputs aggregated back to age and sex
+
+The strongest available external test of the incidence and prevalence
+branches. Each written SA2-level rate is aggregated back over area using
+population weights and compared with the age/sex rate that entered the
+disaggregation. Two branches behave differently:
+
+- **V4a, IRSD-based diseases** (stroke, coronary heart disease, dementia,
+  diabetes, COPD, Parkinson's, depression) are normalised, so a ratio of
+  1 is expected *provided the population is evenly spread across
+  quintiles*. Melbourne's quintiles are equal-count by SA2 but not by
+  population, so a departure from 1 here measures the error introduced by
+  the quintile population weighting (previously a flat `p_socio = 1/5`,
+  now the observed age- and sex-specific shares)
+  and not a coding artefact.
+- **V4b, cancers** apply `rate_area = SIR x rate` with no
+  renormalisation, so nothing forces the weighted mean back to the input.
+  This is the check with the most diagnostic value in the section.
+
+```{r validation-roundtrip-agesex}
+
+# --- V4a: IRSD diseases ---------------------------------------------------
+irsd_input <- inc_cvd_dem_dia_copd_agesex %>%
+  mutate(cause = tolower(gsub(" ", "_", cause)),
+         cause = case_when(
+           cause == "ischemic_heart_disease" ~ "coronary_heart_disease",
+           cause == "alzheimer's_disease_and_other_dementias" ~ "all_cause_dementia",
+           cause == "diabetes_mellitus_type_2" ~ "diabetes",
+           cause == "chronic_obstructive_pulmonary_disease" ~ "copd",
+           cause == "parkinson's_disease" ~ "parkinson",
+           .default = cause),
+         sex = sex_chr(sex)) %>%
+  dplyr::select(cause, age, sex, rate_input = rate)
+
+roundtrip_irsd <- mort_inc_mel_v %>%
+  filter(measure == "incidence") %>%
+  inner_join(pop_wt, by = c("SA2_MAIN16" = "sa2_code", "age", "sex")) %>%
+  group_by(cause, age, sex) %>%
+  summarise(rate_out = weighted.mean(rate, population), .groups = "drop") %>%
+  inner_join(irsd_input, by = c("cause", "age", "sex")) %>%
+  mutate(ratio = rate_out / rate_input)
+
+roundtrip_irsd %>%
+  group_by(cause) %>%
+  summarise(n = n(),
+            median_ratio = median(ratio, na.rm = TRUE),
+            p05 = quantile(ratio, 0.05, na.rm = TRUE),
+            p95 = quantile(ratio, 0.95, na.rm = TRUE),
+            .groups = "drop") %>%
+  arrange(desc(abs(median_ratio - 1))) %>%
+  print(n = Inf)
+
+# --- V4b: cancers, SIR applied without renormalisation --------------------
+# NOTE. cancer_incidence_area is overwritten at line ~1349 with
+#   select(sa2_code, sa2_name, socio, cause, measure, age, sex, prob,
+#          rate = rate_area)
+# which drops `population`, `val_interpolated` and `rate_area_100000`, and
+# renames `site` to `cause`. Referring to those columns here makes dplyr
+# fall through to same-named objects in the global environment, which is
+# what produced the "must be of size N or 1" error.
+#
+# The pipeline already builds exactly this round trip at line ~758, as
+# `compare_age_sex`, while those columns still exist. Reuse it rather than
+# reconstructing. It is computed after the mean-preserving rescale, so
+# rate_ave_100000 is the corrected GBD/AIHW input.
+roundtrip_cancer <- compare_age_sex %>%
+  mutate(sex = sex_chr(sex),
+         ratio = rate_area_100000_av_age_sex / rate_ave_100000) %>%
+  filter(rate_ave_100000 > 0, is.finite(ratio))
+
+roundtrip_cancer %>%
+  group_by(site, sex) %>%
+  summarise(n = n(),
+            median_ratio = median(ratio),
+            p05 = quantile(ratio, 0.05),
+            p95 = quantile(ratio, 0.95),
+            .groups = "drop") %>%
+  arrange(desc(abs(median_ratio - 1))) %>%
+  print(n = Inf)
+
+ggplot(roundtrip_cancer, aes(x = age, y = ratio, colour = sex)) +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  geom_line(lwd = 0.8) +
+  facet_wrap(~ site, scales = "free_y") +
+  labs(x = "Age", y = "Population-weighted SA2 rate / AIHW age-sex rate",
+       title = "V4b. Cancer SIR round trip (no renormalisation applied)") +
+  theme_bw() +
+  theme(legend.position = "bottom")
+
+# --- V4c: did the 5-digit -> 9-digit SA2 remap lose anything? -------------
+# Line ~1369 rejoins `areas` to swap SA2_5DIGITCODE_2016 for
+# SA2_MAINCODE_2016. An unmatched code yields NA and silently drops that
+# SA2 from every downstream output.
+cancer_incidence_area %>%
+  summarise(n_sa2        = n_distinct(sa2_code),
+            expected_sa2 = n_sa2_expected,
+            na_sa2_code  = sum(is.na(sa2_code)),
+            n_causes     = n_distinct(cause),
+            rows         = n()) %>%
+  print()
+
+stopifnot(sum(is.na(cancer_incidence_area$sa2_code)) == 0)
+
+```
+
+A median ratio meaningfully above or below 1 in V4b means the SIR
+adjustment shifts the Melbourne average away from the national age/sex
+rate. Some of that is real — Melbourne is not the national average — but
+the SIR is applied only where `diff == "yes"`; sites where it is `"no"`
+pass `val_interpolated` through unchanged and must return a ratio of
+exactly 1. Those sites are the control group: any departure from 1
+among them indicates a weighting or join error rather than a genuine
+geographic effect.
+
+## V5. External: small-area mortality against published ABS rates
+
+The Melbourne analogue of the Manchester NOMIS comparison. The pipeline
+takes `RR = stdrate / stdrate_ave` from the AURIN ABS deaths file and
+multiplies the Victoria life table by it, so recovering `stdrate` from
+`mort_disagg` is close to tautological for the *area* dimension. What it
+does test is whether the age/sex schedule and the education split have
+been applied without disturbing the area ranking, and whether the
+standardisation is consistent.
+
+```{r validation-mortality-external}
+
+# Age-standardised rate per SA2 from the modelled output, using the
+# Melbourne population as the standard so the comparison is internally
+# consistent with how stdrate_ave was constructed.
+std_pop <- pop_wt %>%
+  group_by(age, sex) %>%
+  summarise(std_population = sum(population), .groups = "drop")
+
+sa2_asdr <- mort_disagg_wt %>%
+  # collapse education first, weighting by that SA2's education shares
+  group_by(sa2_code, age, sex) %>%
+  summarise(rate_agesex = weighted.mean(prob * 1000, p_educ),
+            .groups     = "drop") %>%
+  inner_join(std_pop, by = c("age", "sex")) %>%
+  group_by(sa2_code) %>%
+  summarise(asdr_model = weighted.mean(rate_agesex, std_population),
+            .groups    = "drop")
+
+asdr_compare <- sa2_asdr %>%
+  inner_join(mel_deaths_v %>%
+               dplyr::select(sa2_code, sa2_name, stdrate, RR, pop),
+             by = "sa2_code") %>%
+  filter(pop > 0, !is.na(stdrate)) %>%
+  mutate(ratio = asdr_model / stdrate)
+
+print(rel_summary(asdr_compare$asdr_model, asdr_compare$stdrate,
+                  "V5 modelled ASDR vs AURIN stdrate"))
+
+message("Spearman rank correlation with published stdrate: ",
+        round(cor(asdr_compare$asdr_model, asdr_compare$stdrate,
+                  method = "spearman"), 3))
+
+ggplot(asdr_compare, aes(x = stdrate, y = asdr_model)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  geom_point(alpha = 0.4) +
+  labs(x = "Published ABS standardised rate (per 1000)",
+       y = "Modelled ASDR (per 1000)",
+       title = "V5. Modelled vs published small-area mortality") +
+  theme_bw()
+
+# The ten SA2s furthest from the published rate, for inspection
+asdr_compare %>% arrange(desc(abs(ratio - 1))) %>%
+  dplyr::select(sa2_code, sa2_name, pop, stdrate, asdr_model, ratio) %>%
+  head(10) %>% print()
+
+```
+
+## V6. Output integrity
+
+Structural checks on the four written files. These catch the failure
+modes that do not show up as implausible numbers: dropped SA2s, missing
+ages, probabilities outside `[0, 1]`, and duplicated keys from a
+many-to-many join.
+
+```{r validation-output-integrity}
+
+integrity <- function(d, keys, prob_col = NULL, label) {
+  # educ is NA by design on every non-mortality row; exclude it from the
+  # completeness test and check it separately against that rule.
+  core_keys <- setdiff(keys, "educ")
+  res <- tibble(
+    output   = label,
+    rows     = nrow(d),
+    dup_keys = sum(duplicated(d[keys])),
+    na_core  = sum(!complete.cases(d[core_keys])),   # must be 0
+    n_sa2    = if ("SA2_MAIN16" %in% names(d)) n_distinct(d$SA2_MAIN16)
+               else if ("sa2_code" %in% names(d)) n_distinct(d$sa2_code)
+               else NA_integer_,
+    n_causes = n_distinct(d$cause),
+    age_min  = min(d$age, na.rm = TRUE),
+    age_max  = max(d$age, na.rm = TRUE)
+  )
+  if ("educ" %in% names(d)) {
+    res$educ_na_mort    <- sum(is.na(d$educ) & d$cause == "all_cause_mortality")
+    res$educ_set_nonmort <- sum(!is.na(d$educ) & d$cause != "all_cause_mortality")
+  }
+  if (!is.null(prob_col) && prob_col %in% names(d)) {
+    p <- d[[prob_col]]
+    res$prob_na     <- sum(is.na(p))
+    res$prob_out_01 <- sum(p < 0 | p > 1, na.rm = TRUE)
+  }
+  res
+}
+
+bind_rows(
+  integrity(mort_inc_melbourne, c("age","sex","SA2_MAIN16","educ","cause","measure"),
+            NULL,   "health_transitions_melbourne_raw"),
+  integrity(prev_melbourne,     c("age","sex","SA2_MAIN16","cause"),
+            NULL,   "..._prevalence"),
+  integrity(SM,                 c("age","sex","SA2_MAIN16","educ","cause"),
+            "prob", "health_transitions_melbourne"),
+  integrity(SM_prev,            c("age","sex","SA2_MAIN16","cause"),
+            "prob", "..._prevalence_SA2")
+) %>% print(width = Inf)
+
+# Every requested cause must survive to the SILO/MITO outputs
+check_causes(SM,      keep_causes_silo, "SM (incidence + mortality)")
+check_causes(SM_prev, setdiff(keep_causes_silo, "all_cause_mortality"),
+             "SM_prev (prevalence)")
+
+# All-cause mortality must be complete: 309 SA2 x 101 ages x 2 sexes x 3 educ
+SM %>%
+  filter(cause == "all_cause_mortality") %>%
+  summarise(rows      = n(),
+            expected  = n_sa2_expected * 101 * 2 * 3,
+            n_sa2     = n_distinct(SA2_MAIN16),
+            n_ages    = n_distinct(age),
+            n_educ    = n_distinct(educ)) %>%
+  print()
+
+# Education must be present for mortality and absent for everything else
+SM %>%
+  mutate(has_educ = !is.na(educ)) %>%
+  count(cause, has_educ) %>%
+  filter((cause == "all_cause_mortality" & !has_educ) |
+         (cause != "all_cause_mortality" &  has_educ)) %>%
+  print()
+
+# Ages must run 0-100 with no gaps for every cause in the SILO outputs
+SM %>%
+  group_by(cause) %>%
+  summarise(n_ages = n_distinct(age),
+            gaps   = length(setdiff(0:100, unique(age))),
+            .groups = "drop") %>%
+  filter(gaps > 0) %>%
+  print(n = Inf)
+
+```
+
+
+# Trends (BElen note 17/08/26-no changes to the below code, no trends implementerd in the model)
 
 ## Mortality trends
 
@@ -3137,7 +4215,7 @@ write_csv(SM_prev,
 library(readxl)
 
 # Read the Excel sheet and skip the first 6 rows
-mort_trends <- read_excel(here("melbourne/health/original/ABS/32220ds02_2022-2071_projection_assumptions_detailed.xlsx"), 
+mort_trends <- read_excel(here("melbourne/preprocessing/health/original/ABS/32220ds02_2022-2071_projection_assumptions_detailed.xlsx"), 
                           sheet = "Table 5", skip = 6)
 
 # Select specific columns (1, 2, 4, and 13)
@@ -3161,7 +4239,7 @@ mort_trends_ord[1, "diff"] <- 0 # modify female diff for 0 age 2022 as it is NA.
                     
 # For comparison, trends as predicted in 2017-66 data from ABS
 mort_trends_former_ord <- 
-  read_excel(here("melbourne/health/original/ABS/projections 2017-2066.xls"),
+  read_excel(here("melbourne/preprocessing/health/original/ABS/projections 2017-2066.xls"),
              sheet = "Table 5", skip = 6) %>%
   select(1, 2, 4, 14) %>%
   rename(male=`Victoria...4`, 
@@ -3304,7 +4382,7 @@ cat("Plots have been saved in the 'images/mortality_trends' directory.\n")
 # projections from 2023-2071
 
 # base year (2018)
-mort_base <- readRDS(here("melbourne/health/processed/mort_base.rds")) %>%
+mort_base <- readRDS(here("melbourne/preprocessing/health/processed/mort_base.rds")) %>%
   rename(rate_2018 = rate)
 
 # life tables 2019-22
@@ -3317,10 +4395,10 @@ mort_year <- function(mort_year_location, year) {
     pivot_longer(cols = c("Male", "Female"), names_to = "sex",
                  values_to = paste0("rate_", year))
 }
-mort_2019 <- mort_year("melbourne/health/original/ABS/3302055001DO001_20172019.xlsx", 2019)
-mort_2020 <- mort_year("melbourne/health/original/ABS/3302055001DO001_20182020.xlsx", 2020)
-mort_2021 <- mort_year("melbourne/health/original/ABS/3302055001DO001_20192021.xlsx", 2021)
-mort_2022 <- mort_year("melbourne/health/original/ABS/3302055001DO001_20202022.xlsx", 2022)
+mort_2019 <- mort_year("melbourne/preprocessing/health/original/ABS/3302055001DO001_20172019.xlsx", 2019)
+mort_2020 <- mort_year("melbourne/preprocessing/health/original/ABS/3302055001DO001_20182020.xlsx", 2020)
+mort_2021 <- mort_year("melbourne/preprocessing/health/original/ABS/3302055001DO001_20192021.xlsx", 2021)
+mort_2022 <- mort_year("melbourne/preprocessing/health/original/ABS/3302055001DO001_20202022.xlsx", 2022)
 
 # projections in wide format, from 2023
 mort_proj <- mort_trends_ord %>%
@@ -3338,8 +4416,8 @@ mort_years <- mort_base %>%
   left_join(mort_proj, by = c("age", "sex"))
 
 # save the output
-saveRDS(mort_years, here("melbourne/health/processed/mort_years.rds"))
-write.csv(mort_years, here("melbourne/health/processed/mort_years.csv"), row.names = F)
+saveRDS(mort_years, here("melbourne/preprocessing/health/processed/mort_years.rds"))
+write.csv(mort_years, here("melbourne/preprocessing//health/processed/mort_years.csv"), row.names = F)
 
 # plot the outputs
 mort_years_long <- mort_years %>%
@@ -3395,12 +4473,11 @@ for (i in seq_along(chunks)) {
 
 ## Prevalence trends
 
-Prevalence rates for 2018 and subsequent years. 
+Prevalence rates for 2018 and subsequent years.
 
 This consists of prevalence rates from GBD for 2018 to 2021 for all
 relevant diseases, plus rates from AIHW for specific years for diabetes,
-dementia and COPD. 
-<!-- SP note: the COPD figures from AIHW are much
+dementia and COPD. <!-- SP note: the COPD figures from AIHW are much
 lower than from GBD, and this may be because the AIHW figures only cover
 ICD J43-J44, whereas the GBD figures cover J41-J44. Possibly the COPD
 figures here are not useful and should be discarded. -->
@@ -3413,7 +4490,7 @@ gbd_prev <- prev_agesex_all %>%
   
 
 # AIHW dementia prevalence, 2022, ages 60 to 90
-dem_prev_base <- read_xlsx(here("melbourne/health/original/AIHW/dementia-prevalence.xlsx"),
+dem_prev_base <- read_xlsx(here("melbourne/preprocessing/health/original/AIHW/dementia-prevalence.xlsx"),
                            sheet = "S2.1", skip = 2, col_names = TRUE, n_max = 17) %>%
   rename_with(~ c("sex", "age_range", "no", "no_1000")) %>%
   dplyr::select(sex, age_range, no_1000) %>%
@@ -3444,7 +4521,7 @@ dem_prev <- dem_prev_interp %>%
 
 
 # AIHW diabetes prevalence, 2021, ages 40 to 85
-dia_prev_base <- read_xlsx(here("melbourne/health/original/AIHW/diabetes-prevalence.xlsx"),
+dia_prev_base <- read_xlsx(here("melbourne/preprocessing/health/original/AIHW/diabetes-prevalence.xlsx"),
                         sheet = "Type 2 prevalence", skip = 5, col_names = TRUE,
                         n_max = 11) %>%
   slice(-1) %>%
@@ -3476,7 +4553,7 @@ dia_prev <- dia_prev_interp %>%
 
 
 # AIHW COPD prevalence (multisource), 2018-19, ages 35 to 95
-copd_prev_base <- read_xlsx(here("melbourne/health/original/AIHW/copd-prevalence-multisource.xlsx"),
+copd_prev_base <- read_xlsx(here("melbourne/preprocessing/health/original/AIHW/copd-prevalence-multisource.xlsx"),
                             sheet = "Data extract", skip = 6, col_names = TRUE, n_max = 144) %>%
   rename_with(~ c("year", "sex", "age_range", "population", "PBS_cases", 
                   "PBS_prevalence", "Multisource_cases", "Multisource_prevalence",
@@ -3511,8 +4588,8 @@ copd_prev <- copd_prev_interp %>%
 
 # combine and save
 prev_trends <- bind_rows(gbd_prev, dem_prev, dia_prev, copd_prev)
-saveRDS(prev_trends, file=here("melbourne/health/processed/health_prev_trends.rds"))
-write.csv(prev_trends, here("melbourne/health/processed/health_prev_trends.csv"), row.names = F)
+saveRDS(prev_trends, file=here("melbourne/preprocessing/health/processed/health_prev_trends.rds"))
+write.csv(prev_trends, here("melbourne/preprocessing/health/processed/health_prev_trends.csv"), row.names = F)
 
 ```
 
@@ -3525,8 +4602,8 @@ and education.
 
 ```{r}
 # read in the saved tables
-mort_years <- readRDS(here("melbourne/health/processed/mort_years.rds"))
-mort_disagg_factors <- readRDS(here("melbourne/health/processed/mort_disagg_factors.rds"))
+mort_years <- readRDS(here("melbourne/preprocessing/health/processed/mort_years.rds"))
+mort_disagg_factors <- readRDS(here("melbourne/preprocessing/health/processed/mort_disagg_factors.rds"))
 
 # calculate disaggregated rates, with option to select a single year
 mort <- mort_years %>%
@@ -3555,6 +4632,6 @@ mort <- mort_years %>%
          rate = -log(1 - prob) * 1000) %>%
   
   # select required fields
-  dplyr::select(age, sex, year, sa2_code, sa2_name, educ, rate, prob)
+  dplyr::select(age, sex = sex.x, year, sa2_code, sa2_name, educ, rate, prob)
 
 ```

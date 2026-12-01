@@ -9,7 +9,9 @@ to_install <- pkgs[!pkgs %in% rownames(installed.packages())]
 if (length(to_install)) install.packages(to_install)
 invisible(lapply(pkgs, library, character.only = TRUE))
 
-zones    <- readr::read_csv("prep_data_spatial/data/zoneSystem.csv", show_col_types = FALSE)
+source("prep_data_spatial/00_paths.R")   # zone_path, scenarios, pp/hh/dd paths
+check_inputs(zone_path)
+zones    <- readr::read_csv(zone_path, show_col_types = FALSE)
 gm_lsoas <- unique(zones$lsoa21cd)
 
 # LSOA21 BGC (generalised, clipped) FeatureServer, layer 0.

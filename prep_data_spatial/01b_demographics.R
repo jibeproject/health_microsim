@@ -1,7 +1,7 @@
 # =============================================================================
 # STAGE 1b — Demographic profile per LSOA and per LAD (synthetic population)
 #
-# Chains person -> household -> zone(OA) -> LSOA -> LAD, then summarises:
+# Chains person -> household -> dwelling -> zone(OA) -> LSOA -> LAD, then summarises:
 #   age:    mean, min, max
 #   gender: counts/percent  (1 = male, 2 = female)
 #   IMD:    the LSOA's own decile (imd10), plus a 5-group quintile
@@ -18,19 +18,28 @@ to_install <- pkgs[!pkgs %in% rownames(installed.packages())]
 if (length(to_install)) install.packages(to_install)
 invisible(lapply(pkgs, library, character.only = TRUE))
 
-pp_path   <- "prep_data_spatial/data/pp_2021.csv"
-hh_path   <- "prep_data_spatial/data/hh_2021.csv"
-zone_path <- "prep_data_spatial/data/zoneSystem.csv"
+source("prep_data_spatial/00_paths.R")   # zone_path, scenarios, pp/hh/dd paths
+check_inputs(c(pp_path, hh_path, dd_path, zone_path))
 
-con <- dbConnect(duckdb::duckdb())
-on.exit(dbDisconnect(con, shutdown = TRUE), add = TRUE)
-dbExecute(con, "PRAGMA temp_directory='duckdb_tmp';")
+# Spill-to-disk dir for large sorts/quantiles. Absolute path outside OneDrive
+# (tempdir()), created up front and set at connect time, so DuckDB never has to
+# create or switch it mid-session.
+duckdb_tmp <- file.path(tempdir(), "duckdb_tmp")
+dir.create(duckdb_tmp, showWarnings = FALSE, recursive = TRUE)
 
-# person -> household gives zone (oaID). Aggregate age/gender by zone first
-# (DuckDB streams both CSVs; only the join keys + age/gender are needed).
+# NOTE: no on.exit() here. When the script is run with source(), a top-level
+# on.exit() fires as soon as that line finishes, which shut the database down
+# before the first query. We disconnect explicitly at the end instead.
+con <- dbConnect(duckdb::duckdb(
+  config = list(temp_directory = normalizePath(duckdb_tmp, winslash = "/"))
+))
+
+# person -> household -> dwelling gives zone (oaID); hh_2021.csv has no zone,
+# only a dwelling id, and the zone lives in dd_2021.csv. Aggregate age/gender by zone first
+# (DuckDB streams the CSVs; only the join keys + age/gender are needed).
 # Age bands: <18, 18-24, 25-44, 45-65, 66+
 sql <- sprintf("
-  SELECT h.zone               AS oaID,
+  SELECT d.zone               AS oaID,
          count(*)             AS n_people,
          avg(p.age)           AS age_mean,
          min(p.age)           AS age_min,
@@ -45,8 +54,10 @@ sql <- sprintf("
   FROM read_csv_auto('%s', header=true) p
   JOIN read_csv_auto('%s', header=true) h
     ON p.hhid = h.id
-  GROUP BY h.zone",
-               pp_path, hh_path)
+  JOIN read_csv_auto('%s', header=true) d
+    ON h.dwelling = d.id
+  GROUP BY d.zone",
+               pp_path, hh_path, dd_path)
 
 by_oa <- dbGetQuery(con, sql)
 message("Aggregated population for ", nrow(by_oa), " OAs.")
@@ -150,3 +161,5 @@ lad_profile <- lad_core |>
 saveRDS(lad_profile, "app_spatial/lad_profile.rds")
 message("Saved app_spatial/lad_profile.rds (", nrow(lad_profile), " LADs)")
 print(utils::head(lad_profile))
+
+dbDisconnect(con, shutdown = TRUE)
