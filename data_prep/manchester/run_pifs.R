@@ -3,7 +3,7 @@
 ##
 ## PIFs (population impact fractions) of the Java run set in
 ## config/run_config.R, from its reference scenario's person-level RRs
-## (RRs/<REF_SCENARIO>/pp_rr_2021.parquet or .csv), by sex x 5-year age group x IMD decile
+## (exposures/<REF_SCENARIO>/pp_rr_2021.csv or .parquet), by sex x 5-year age group x IMD decile
 ## (with a pooled row per sex x age group). functions/pif_calc.R (next to this script) does the work.
 ## Diseases at the start come from BASE_PREVALENCE_FILE (config/run_config.R),
 ## the same file the microsimulation starts from.

@@ -28,8 +28,8 @@ source(here("config/paths.R"))           # JIBE_ROOT, MANCHESTER_ROOT, LOCAL_DAT
 RUN_NAME <- "261126_normalisation"   # folder under scenOutput/ of the Java run
 
 RUN_DIR <- file.path(MANCHESTER_ROOT, "scenOutput", RUN_NAME)
-RR_ROOT <- file.path(RUN_DIR, "RRs")    # one folder per scenario, with pp_rr_2021.parquet/.csv
-REF_SCENARIO <- "base"                  # folder of the reference scenario under RRs/
+RR_ROOT <- file.path(RUN_DIR, "exposures")   # one folder per scenario, with pp_rr_2021.csv (or .parquet)
+REF_SCENARIO <- "latest_base"                # folder of the reference scenario under exposures/
 
 # Java person-level RRs of a scenario: the .parquet if it is there (much faster
 # to read), otherwise the .csv
@@ -60,4 +60,4 @@ RATES_FILE <- file.path(HEALTH_PROCESSED, paste0("health_transitions_manchester_
 # run_pifs.R and run_microsim.R, so the PIFs and the microsimulation start from the
 # same people with the same diseases. It depends on the synthetic population,
 # not on the Java run.
-BASE_PREVALENCE_FILE <- file.path(HEALTH_PROCESSED, "base_prevalence_id_clean_DDMMYY.csv")
+BASE_PREVALENCE_FILE <- file.path(HEALTH_PROCESSED, "base_prevalence_id_clean_011226.csv")
