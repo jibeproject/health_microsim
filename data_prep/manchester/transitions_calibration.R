@@ -143,6 +143,20 @@ if ("run_name" %in% names(pifs)) {
   }
   pifs <- select(pifs, -run_name)
 }
+# ... and from the RR file the config names now (the same run can have
+# several, e.g. RRs/base and exposures/latest_base)
+if ("rr_file" %in% names(pifs)) {
+  if (!all(normalizePath(pifs$rr_file, mustWork = FALSE) ==
+           normalizePath(rr_file(REF_SCENARIO), mustWork = FALSE))) {
+    stop(PATHS$pifs, " was made from ", paste(unique(pifs$rr_file), collapse = ", "),
+         ", not ", rr_file(REF_SCENARIO), ". Re-run data_prep/manchester/run_pifs.R.")
+  }
+  pifs <- select(pifs, -rr_file)
+} else {
+  warning(PATHS$pifs, " does not say which RR file it came from: re-run ",
+          "data_prep/manchester/run_pifs.R to be sure it matches ", rr_file(REF_SCENARIO), ".",
+          call. = FALSE)
+}
 message("Adjusting rates with the PIFs of run ", RUN_NAME)
 
 if (!"imd_decile" %in% names(pifs)) {

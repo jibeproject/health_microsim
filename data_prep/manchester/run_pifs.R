@@ -3,7 +3,7 @@
 ##
 ## PIFs (population impact fractions) of the Java run set in
 ## config/run_config.R, from its reference scenario's person-level RRs
-## (exposures/<REF_SCENARIO>/pp_rr_2021.csv or .parquet), by sex x 5-year age group x IMD decile
+## (exposures/<REF_SCENARIO>/pp_rr_2021.csv), by sex x 5-year age group x IMD decile
 ## (with a pooled row per sex x age group). functions/pif_calc.R (next to this script) does the work.
 ## Diseases at the start come from BASE_PREVALENCE_FILE (config/run_config.R),
 ## the same file the microsimulation starts from.
@@ -21,7 +21,10 @@ ref_rr <- rr_file(REF_SCENARIO)
 if (!file.exists(ref_rr)) stop("No reference RR file for run ", RUN_NAME, ": ", ref_rr)
 message("Run ", RUN_NAME, ": reading ", ref_rr)
 
-pifs <- calculate_pif(read_pp_rr(ref_rr), BASE_PREVALENCE_FILE)
+# only the columns calculate_pif() uses: the file is ~1 GB with ~35 other SILO columns
+pifs <- calculate_pif(read_pp_rr(ref_rr, cols = c("id", "age", "gender", "zone"), rr = TRUE),
+                      BASE_PREVALENCE_FILE)
 pifs$run_name <- RUN_NAME                  # provenance, checked by transitions_calibration.R
+pifs$rr_file  <- ref_rr                    # the RR file the PIFs come from (also checked)
 write_csv(pifs, PIFS_FILE)
 message("Wrote ", nrow(pifs), " rows to ", PIFS_FILE)

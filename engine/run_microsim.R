@@ -31,7 +31,7 @@ SCENARIOS <- list.dirs(RR_ROOT, full.names = FALSE, recursive = FALSE)
 if (!REF_SCENARIO %in% SCENARIOS) stop("No reference scenario folder '", REF_SCENARIO, "' in ", RR_ROOT)
 SCENARIOS <- c(REF_SCENARIO, setdiff(SCENARIOS, REF_SCENARIO))
 missing   <- SCENARIOS[!file.exists(rr_file(SCENARIOS))]
-if (length(missing)) stop("No pp_rr_2021.parquet or .csv for: ", paste(missing, collapse = ", "))
+if (length(missing)) stop("No pp_rr_2021.csv for: ", paste(missing, collapse = ", "))
 
 # 2. Health inputs ===============================================================
 # Transition rates by LSOA for this run (data_prep/manchester/transitions_calibration.R, file name

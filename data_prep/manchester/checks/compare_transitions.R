@@ -22,8 +22,7 @@
 ##   ratio_by_age.png, ratio_by_imd.png   newest / previous version, rate_raw
 ## and prints the cause table.
 ##
-## Run from the project folder. Needs data.table, ggplot2 and (for the parquet
-## population file) arrow. Each transitions file is ~460 MB; they are read one
+## Run from the project folder. Needs data.table and ggplot2. Each transitions file is ~460 MB; they are read one
 ## at a time, only the columns needed.
 ###############################################################################
 
