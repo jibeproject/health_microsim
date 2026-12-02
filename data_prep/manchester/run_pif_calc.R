@@ -1,7 +1,7 @@
 # ============================================================
 # Run the PIF calculation and write the pifs CSV.
 #
-#   pp_rr_<YEAR>.csv          (synthetic population + exposure RRs,
+#   pp_rr_2021.csv            (synthetic population + exposure RRs,
 #        |                     one file per scenario, from SILO)
 #        |  calculate_pif()   [functions/pif_calc.R]
 #        v
@@ -33,18 +33,17 @@ source(here("config/run_config.R"))
 # Config
 # ------------------------------------------------------------
 
-# SILO run that produced the exposures + RRs. Change this when a new
-# model run supersedes it, and change RUN_TAG with it so old PIF files
-# are never silently overwritten by PIFs from a different run.
-RUN_DIR <- "X:/HealthImpact/Data/Country/UK/JIBE/manchester/scenOutput/normalization_fix_052226/microData"
-RUN_TAG <- "norm052226"
-YEAR    <- 2021
+# The SILO run, and where its person-level RRs are, come from
+# config/run_config.R (RUN_NAME, RR_ROOT, REF_SCENARIO, rr_file()); the
+# output file names carry RUN_NAME, so PIFs from different runs never
+# overwrite each other.
+RUN_TAG <- RUN_NAME
 
+# label (used in the output file name) = folder under RR_ROOT. The reference
+# scenario is the one calibration consumes; add the other scenarios' folders
+# under exposures/ for scenario PIFs, e.g. green = "latest_green".
 SCENARIOS <- c(
-  reference  = "reference",
-  safeStreet = "safeStreet",
-  green      = "green",
-  goDutch    = "goDutch_220726"
+  reference = REF_SCENARIO
 )
 
 # Baseline only by default: that is the one calibration consumes.
@@ -78,11 +77,11 @@ if (length(unknown)) {
 # occupation, income, ...); dropping them at read time keeps the
 # pivot_longer inside calculate_pif() from running out of memory.
 # ------------------------------------------------------------
-read_pp_rr <- function(path) {
+read_pp_rr_for_pifs <- function(path) {
   if (!file.exists(path)) {
     stop("Synthetic population with RRs not found:\n  ", path,
-         "\nCheck RUN_DIR / SCENARIOS at the top of this script, and that ",
-         "the X: drive is mounted.")
+         "\nCheck RR_ROOT / REF_SCENARIO in config/run_config.R and SCENARIOS ",
+         "at the top of this script, and that the shared drive is mounted.")
   }
 
   all_cols  <- names(fread(path, nrows = 0))
@@ -144,8 +143,7 @@ out_paths <- character(0)
 
 for (scen in SCENARIOS_TO_RUN) {
 
-  in_path  <- file.path(RUN_DIR, SCENARIOS[[scen]], "microData",
-                        paste0("pp_rr_", YEAR, ".csv"))
+  in_path  <- rr_file(SCENARIOS[[scen]])
   # A sampled run is a test, so it must never land on the filename the
   # calibration reads.
   suffix   <- if (is.null(SAMPLE_N)) "" else paste0("_sample", SAMPLE_N)
@@ -156,7 +154,7 @@ for (scen in SCENARIOS_TO_RUN) {
   message("in : ", in_path)
 
   t0 <- Sys.time()
-  synth_pop <- read_pp_rr(in_path)
+  synth_pop <- read_pp_rr_for_pifs(in_path)
   message("read ", format(nrow(synth_pop), big.mark = ","), " people x ",
           ncol(synth_pop), " cols in ",
           round(difftime(Sys.time(), t0, units = "mins"), 1), " min")
@@ -167,6 +165,7 @@ for (scen in SCENARIOS_TO_RUN) {
 
   check_pifs(pifs, scen)
 
+  pifs$run_name <- RUN_NAME       # provenance, checked by transitions_calibration.R
   write_csv(pifs, out_path)
   out_paths <- c(out_paths, out_path)
 

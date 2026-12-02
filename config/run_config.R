@@ -28,27 +28,26 @@ source(here("config/paths.R"))           # JIBE_ROOT, MANCHESTER_ROOT, LOCAL_DAT
 RUN_NAME <- "261126_normalisation"   # folder under scenOutput/ of the Java run
 
 RUN_DIR <- file.path(MANCHESTER_ROOT, "scenOutput", RUN_NAME)
-RR_ROOT <- file.path(RUN_DIR, "exposures")   # one folder per scenario, with pp_rr_2021.csv (or .parquet)
+RR_ROOT <- file.path(RUN_DIR, "exposures")   # one folder per scenario, with pp_rr_2021.csv
 REF_SCENARIO <- "latest_base"                # folder of the reference scenario under exposures/
 
-# Java person-level RRs of a scenario: the .parquet if it is there (much faster
-# to read), otherwise the .csv
-rr_file <- function(scen) {
-  pq <- file.path(RR_ROOT, scen, "pp_rr_2021.parquet")
-  ifelse(file.exists(pq), pq, file.path(RR_ROOT, scen, "pp_rr_2021.csv"))
-}
+# Java person-level RRs of a scenario (pp_rr_2021.csv)
+rr_file <- function(scen) file.path(RR_ROOT, scen, "pp_rr_2021.csv")
 
-# Read a pp_rr file, .parquet or .csv, optionally only some columns
-read_pp_rr <- function(path, cols = NULL) {
-  if (!file.exists(path)) stop("No RR file: ", path, call. = FALSE)
-  if (grepl("\\.parquet$", path)) {
-    if (!requireNamespace("arrow", quietly = TRUE)) stop("The arrow package is needed to read ", path, call. = FALSE)
-    x <- if (is.null(cols)) arrow::read_parquet(path) else arrow::read_parquet(path, col_select = dplyr::all_of(cols))
-    tibble::as_tibble(x)
-  } else {
-    if (is.null(cols)) readr::read_csv(path, show_col_types = FALSE)
-    else readr::read_csv(path, col_select = dplyr::all_of(cols), show_col_types = FALSE)
+# Read a pp_rr file (~1 GB) with data.table::fread, keeping only what is
+# needed: cols = columns to keep (NULL = all), rr = TRUE adds every rr_* column.
+read_pp_rr <- function(path, cols = NULL, rr = FALSE) {
+  if (!file.exists(path)) stop("No RR file: ", path, " (check RR_ROOT / REF_SCENARIO in config/run_config.R)", call. = FALSE)
+  keep <- NULL
+  if (!is.null(cols) || rr) {
+    hdr  <- names(data.table::fread(path, nrows = 0L))
+    miss <- setdiff(cols, hdr)
+    if (length(miss)) stop(path, " has no column(s): ", paste(miss, collapse = ", "), call. = FALSE)
+    rr_cols <- if (rr) grep("^rr_", hdr, value = TRUE, ignore.case = TRUE) else character(0)
+    if (rr && !length(rr_cols)) stop(path, " has no rr_* columns.", call. = FALSE)
+    keep <- unique(c(cols, rr_cols))
   }
+  tibble::as_tibble(data.table::fread(path, select = keep, showProgress = FALSE))
 }
 
 HEALTH_PROCESSED <- here("manchester/health/processed")

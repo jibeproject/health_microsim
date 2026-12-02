@@ -25,7 +25,7 @@ Run every script from the project folder (open `health_microsim.Rproj`). Paths i
 1. `data_prep/manchester/health_data_Manchester.Rmd`: GBD, ONS and NDRS data → `health_transitions_manchester_raw.csv` and `health_transitions_manchester_prevalence.csv` (in `manchester/health/processed/`).
 2. `data_prep/manchester/assign_prevalence.R`: diseases at the start, per person → `base_prevalence_id_clean_<date>.csv`; set `BASE_PREVALENCE_FILE` in `config/run_config.R` to it. Done once per synthetic population; the PIFs and the microsimulation both start from this file.
 3. Set `RUN_NAME` in `config/run_config.R` to the Java run, then:
-   1. `data_prep/manchester/run_pifs.R`: PIFs from the run's reference RRs (`exposures/latest_base/pp_rr_2021.csv`, or `.parquet`) → `pifs_reference_<RUN_NAME>.csv`
+   1. `data_prep/manchester/run_pifs.R`: PIFs from the run's reference RRs (`exposures/latest_base/pp_rr_2021.csv`) → `pifs_reference_<RUN_NAME>.csv`
    2. `data_prep/manchester/transitions_calibration.R`: rates by LSOA, `rate` = `rate_raw` × (1 − PAF) → `health_transitions_manchester_<RUN_NAME>.csv` (stops if the PIFs come from another run)
 4. `engine/run_microsim.R`: the microsimulation, for every scenario of the run. Outputs go to `output/microsim/<RUN_NAME>/scenario_<name>/`.
 
