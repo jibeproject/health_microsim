@@ -24,7 +24,7 @@ source(here("config/run_config.R"))      # RUN_NAME, rr_file(), RATES_FILE
 # 1. Java model run ==============================================================
 message("Java run: ", RUN_NAME)
 
-# Scenarios: every folder under RRs/, with the reference (REF_SCENARIO, in
+# Scenarios: every folder under exposures/ (RR_ROOT), with the reference (REF_SCENARIO, in
 # config/run_config.R) first. To run only some, list them instead, e.g.
 # SCENARIOS <- c(REF_SCENARIO, "green").
 SCENARIOS <- list.dirs(RR_ROOT, full.names = FALSE, recursive = FALSE)

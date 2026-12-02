@@ -482,16 +482,32 @@ transition_data <- bind_rows(
   mutate(
     # stratified where available, else pooled, else 0
     paf_combined_traditional = coalesce(paf_strat, paf_pool, 0),
-    paf_combined_traditional = if_else(age < 20, 0,
-                                       paf_combined_traditional),
+    # The PIF adjustment must sit exactly where the Java model multiplies
+    # the rate by the exposure relative risks, or the exposure effect is
+    # removed where it is never added back (or the reverse). Since silo
+    # commit 04ec900 (2026-11-17, DiseaseModelMCR / DeathStrategyMCR):
+    #   all-cause mortality  all ages
+    #   all-cause dementia   age 50+
+    #   breast cancer        women only (age 18+)
+    #   other diseases       age 18+
+    # Elsewhere Java uses the transition rate as is, so rate = rate_raw.
+    # (Before, the PAF was set to 0 below age 20 for every cause.)
+    rr_applies = dplyr::case_when(
+      cause == "all_cause_mortality"           ~ TRUE,
+      cause == "all_cause_dementia"            ~ age >= 50,
+      cause == "breast_cancer" & sex == "male" ~ FALSE,
+      TRUE                                     ~ age >= 18
+    ),
+    paf_combined_traditional = if_else(rr_applies, paf_combined_traditional, 0),
     pif_source = dplyr::case_when(
-      age < 20          ~ "none_age<20",
+      !rr_applies       ~ "none_no_rr_in_java",
       !is.na(paf_strat) ~ "imd_stratified",
       !is.na(paf_pool)  ~ "pooled_fallback",
       TRUE              ~ "missing_zeroed"
     ),
     rate = rate_raw * (1 - paf_combined_traditional)
   ) %>%
+  select(-rr_applies) %>%
   mutate(
     # IMPORTANT: keep this numeric and consistent (fixes earlier error)
     sex = sex_to_num(sex)
@@ -1113,29 +1129,25 @@ endo_male <- dt[cause == "endometrial_cancer" & sex == 1L, .N]
 chk(endo_male == 0L,
     sprintf("endometrial_cancer has no male rows (got %d)", endo_male))
 
-# ---- Did the PIF actually apply? ---------------------------
-# rate == rate_raw means no adjustment. Expect exactly ages 0-19,
-# i.e. 20/101 = 19.80%, for EVERY cause. The diabetes exemption was
-# removed in 2026-08 with Treatment A: nothing now re-anchors rate and
-# rate_raw separately below age 40, so diabetes must satisfy the same
-# rule as everything else. If it does not, investigate rather than exempt.
-unc <- dt[, .(pct_unadj = round(100 * mean(abs(rate - rate_raw) < 1e-12), 2)),
-          by = cause][order(-pct_unadj)]
+# ---- Did the PIF apply exactly where Java applies relative risks? ----
+# Java (silo DiseaseModelMCR / DeathStrategyMCR, since 2026-11-17) applies
+# the exposure relative risks to mortality at all ages, to dementia from
+# age 50, to breast cancer in women only and to the other diseases from 18.
+# rate must equal rate_raw everywhere else, and differ from it where they
+# apply (barring a PAF of exactly 0 or a zero rate).
+dt[, rr_applies := data.table::fcase(cause == "all_cause_mortality", TRUE,
+                                     cause == "all_cause_dementia", age >= 50L,
+                                     cause == "breast_cancer" & sex == 1L, FALSE,
+                                     default = age >= 18L)]
+unc <- dt[, .(pct_unadjusted = round(100 * mean(abs(rate - rate_raw) < 1e-12), 2),
+              pct_no_rr_in_java = round(100 * mean(!rr_applies), 2)),
+          by = cause][order(-pct_unadjusted)]
 print(unc)
-
-expected_pct <- round(100 * 20 / n_age, 2)
-off <- unc[abs(pct_unadj - expected_pct) > 0.5]
-chk(nrow(off) == 0L,
-    sprintf("all causes ~%.2f%% unadjusted (ages 0-19)",
-            expected_pct))
-if (nrow(off)) print(off)
-
-# Under-20 rows must be untouched; 20+ rows should nearly all move.
-# No cause is exempt as of 2026-08 (Treatment A withdrawn).
-chk(dt[age < 20, all(abs(rate - rate_raw) < 1e-12)],
-    "ages 0-19 are never PIF-adjusted")
-chk(dt[age >= 20, mean(abs(rate - rate_raw) > 1e-12)] > 0.99,
-    "ages 20+ are PIF-adjusted")
+chk(dt[rr_applies == FALSE, all(abs(rate - rate_raw) < 1e-12)],
+    "rows where Java applies no relative risk are never PIF-adjusted")
+chk(dt[rr_applies == TRUE & rate_raw > 0, mean(abs(rate - rate_raw) > 1e-12)] > 0.99,
+    "rows where Java applies relative risks are PIF-adjusted")
+dt[, rr_applies := NULL]
 
 # ---- Plausibility of the adjustment ------------------------
 # rate = rate_raw * (1 - PAF). A PAF outside roughly [-1, 1] would be
