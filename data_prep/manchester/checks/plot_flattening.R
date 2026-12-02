@@ -33,10 +33,13 @@ source(here("config/run_config.R"))   # HEALTH_PROCESSED, RATES_FILE, RR_TAG, rr
 #   "diabetes from 80" = vfile("ddmmyy", "diab80")
 vfile <- function(date, flat) file.path("versions",
   paste0("health_transitions_manchester_", RR_TAG, "_", date, "_", flat, ".csv"))
+# The run of 2 Dec 2026 with the old flattening, saved before the settings
+# were added to the names: as saved, or renamed to end in _flattened.
+old_file <- file.path("versions", paste0("health_transitions_manchester_", RR_TAG, c("_021226_flattened.csv", "_021226.csv")))
+old_file <- c(old_file[file.exists(file.path(HEALTH_PROCESSED, old_file))], old_file[1])[1]
 VERSIONS <- c(
   "no flattening"   = vfile(format(Sys.Date(), "%d%m%y"), "noflat"),
-  "old: all causes" = file.path("versions",   # all PEAK_FLATTEN_CAUSES + diabetes from 85
-                                paste0("health_transitions_manchester_", RR_TAG, "_021226_flattened.csv")),
+  "old: all causes" = old_file,   # all PEAK_FLATTEN_CAUSES + diabetes from 85
   "current run"     = basename(RATES_FILE)   # settings as in transitions_calibration.R
 )
 
