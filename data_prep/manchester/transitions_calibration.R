@@ -648,7 +648,25 @@ stopifnot(sum(is.na(transition_data$rate)) == 0)
 # Applied to BOTH rate (calibrated) and rate_raw independently.
 # ============================================================
 
-# Diseases receiving the peak-flatten fix (Treatment B).
+# ---- Switches for Treatment B -------------------------------------------
+# Two independent switches:
+#
+# APPLY_PEAK_FLATTEN (the causes in PEAK_FLATTEN_CAUSES, NOT diabetes)
+#   FALSE: these causes keep the shape of their GBD North West curve at the
+#          oldest ages (as disaggregated in health_data_Manchester.Rmd).
+#   TRUE : each is held at its peak value for all ages after the peak.
+#   Turned off 2026-12-02: the flattening raised rates at 85+ well above GBD
+#   (myeloid leukaemia +52-60%, breast +18-38%, colon and lung +6-21%), more
+#   than the case for it as a sparse-count artefact supports.
+#
+# APPLY_DIABETES_FLATTEN (diabetes only)
+#   FALSE: diabetes keeps its GBD shape at the oldest ages.
+#   TRUE : diabetes is held flat from DIABETES_FLATTEN_FROM (see below).
+#   On since 2026-12-02: UK primary-care data do not show GBD's old-age fall.
+APPLY_PEAK_FLATTEN     <- FALSE
+APPLY_DIABETES_FLATTEN <- TRUE
+
+# Diseases receiving the peak-flatten fix (Treatment B), when switched on.
 # Derived from the gbdp.csv diagnostic above, not from expectation.
 # Figures in comments are pct decline from peak band to 95+, by sex.
 PEAK_FLATTEN_CAUSES <- c(
@@ -662,18 +680,25 @@ PEAK_FLATTEN_CAUSES <- c(
   "head_neck_cancer"    #  -7 M /  -2 F, peak 90-94 M (borderline)
 )
 
-# Diabetes: deliberate override of rule (ii).
+# Diabetes (APPLY_DIABETES_FLATTEN): deliberate override of rule (ii).
 #
 # Its peak band is 60-64, below the age-70 threshold, so the rule would
-# exclude it. But the decline is -98% (632 -> 10.9 per 100k), which is
-# categorically larger than anything else in the file and is not a credible
-# epidemiological gradient -- incidence does not fall to a sixtieth of its
-# peak. Flattening from the peak would overwrite 36 years of curve, so it is
-# flattened from age 85 only: the real 65-85 decline is preserved and just
-# the sparse-count tail is held flat.
+# exclude it. But GBD North West falls by 98% from the peak (male 632 per
+# 100k at 60-64 to 10.9 at 95+), which UK primary-care data do not show:
+#   - THIN (GP records): type 2 incidence is highest at 70-79 (12.7 per 1,000
+#     person-years in men, 10.3 in women), with 60-69 second and 80-89 third,
+#     i.e. at 80-89 lower than the peak but of the same order;
+#   - CPRD 2004-2021 (medRxiv 10.1101/2024.03.04.24303693): highest at 65-74
+#     (12.8 per 1,000 in 2004, 9.2 in 2021).
+# So the rate is held flat from DIABETES_FLATTEN_FROM: the rate at that age
+# (in each LSOA and sex) is used at every older age. Flattening from the GBD
+# peak would overwrite 36 years of curve; from 85 (the earlier setting) keeps
+# a rate GBD has already cut most of the way. 80 is the first age the UK data
+# above put clearly out of line with GBD's fall.
 #
-# Set to NA to disable and leave diabetes wholly unmodified.
-DIABETES_FLATTEN_FROM <- 85L
+# Only rate_raw is flattened; rate is then rate_raw x the (1 - PAF) of the
+# same age, so the PIF adjustment is unchanged.
+DIABETES_FLATTEN_FROM <- 80L
 
 # Diseases with no fix (Treatment C).
 # Grouped by reason; see the block comment above for the evidence.
@@ -819,11 +844,16 @@ fix_peak_flatten <- function(vals, ages, min_peak_age = 70L, from_age = NA_integ
 
 message("Applying post-processing rate fixes ...")
 message("  Treatment A (NDA ramp):    WITHDRAWN -- no causes")
-message("  Treatment B (peak-flatten): ", paste(PEAK_FLATTEN_CAUSES, collapse = ", "))
-if (!is.na(DIABETES_FLATTEN_FROM)) {
-  message("  Treatment B (diabetes):     flattened from age ", DIABETES_FLATTEN_FROM)
+if (APPLY_PEAK_FLATTEN) {
+  message("  Treatment B (peak-flatten): ", paste(PEAK_FLATTEN_CAUSES, collapse = ", "))
 } else {
-  message("  Treatment B (diabetes):     disabled")
+  message("  Treatment B (peak-flatten): SWITCHED OFF (APPLY_PEAK_FLATTEN = FALSE) -- ",
+          "these causes keep their GBD shape at the oldest ages")
+}
+if (APPLY_DIABETES_FLATTEN) {
+  message("  Treatment B (diabetes):     rate_raw held flat from age ", DIABETES_FLATTEN_FROM)
+} else {
+  message("  Treatment B (diabetes):     SWITCHED OFF (APPLY_DIABETES_FLATTEN = FALSE)")
 }
 message("  Treatment C (no fix):      ", paste(NO_FIX_CAUSES, collapse = ", "))
 
@@ -831,7 +861,7 @@ message("  Treatment C (no fix):      ", paste(NO_FIX_CAUSES, collapse = ", "))
 all_causes <- unique(transition_data$cause)
 unaccounted <- setdiff(all_causes,
                        c(PEAK_FLATTEN_CAUSES, NO_FIX_CAUSES, "diabetes"))
-if (length(unaccounted) > 0) {
+if (APPLY_PEAK_FLATTEN && length(unaccounted) > 0) {
   warning("The following causes are not assigned to any treatment in section 6 ",
           "and will receive NO fix by default. Add them to PEAK_FLATTEN_CAUSES ",
           "or NO_FIX_CAUSES as appropriate: ",
@@ -844,31 +874,43 @@ if (length(unaccounted) > 0) {
 transition_data_prefix <- transition_data %>%
   select(lsoa21cd, sex, cause, age, rate_prefix = rate, rate_raw_prefix = rate_raw)
 
-transition_data <- transition_data %>%
-  group_by(lsoa21cd, sex, cause) %>%
-  group_modify(~ {
-    df <- .x %>% arrange(age)
-    cz <- .y$cause
-    
-    # Treatment A withdrawn 2026-08.
-    if (cz %in% PEAK_FLATTEN_CAUSES) {
-      # Treatment B: hold at peak value after the peak age, provided the
-      # peak is at or above min_peak_age.
-      df$rate     <- fix_peak_flatten(df$rate,     df$age)
-      df$rate_raw <- fix_peak_flatten(df$rate_raw, df$age)
-      
-    } else if (cz == "diabetes" && !is.na(DIABETES_FLATTEN_FROM)) {
-      # Treatment B, restricted window: flatten only the sparse-count tail
-      # and preserve the real mid-life decline below DIABETES_FLATTEN_FROM.
-      df$rate     <- fix_peak_flatten(df$rate,     df$age,
-                                      from_age = DIABETES_FLATTEN_FROM)
-      df$rate_raw <- fix_peak_flatten(df$rate_raw, df$age,
-                                      from_age = DIABETES_FLATTEN_FROM)
-    }
-    # Treatment C: no modification
-    df
-  }) %>%
-  ungroup()
+# Only the causes being changed go through group_modify (it is slow over
+# every LSOA x sex x cause); the rest are left exactly as they are.
+flatten_causes <- c(if (APPLY_PEAK_FLATTEN) PEAK_FLATTEN_CAUSES,
+                    if (APPLY_DIABETES_FLATTEN) "diabetes")
+if (length(flatten_causes) > 0) {
+  flattened <- transition_data %>%
+    filter(cause %in% flatten_causes) %>%
+    group_by(lsoa21cd, sex, cause) %>%
+    group_modify(~ {
+      df <- .x %>% arrange(age)
+      cz <- .y$cause
+
+      # Treatment A withdrawn 2026-08.
+      if (cz == "diabetes") {
+        # Treatment B, restricted window: hold rate_raw flat from
+        # DIABETES_FLATTEN_FROM, then rate = rate_raw x (1 - PAF) of the
+        # same age, so the PIF adjustment stays as calibrated above.
+        one_minus_paf <- ifelse(df$rate_raw > 0, df$rate / df$rate_raw, 1)
+        df$rate_raw <- fix_peak_flatten(df$rate_raw, df$age,
+                                        from_age = DIABETES_FLATTEN_FROM)
+        df$rate     <- df$rate_raw * one_minus_paf
+      } else {
+        # Treatment B: hold at peak value after the peak age, provided the
+        # peak is at or above min_peak_age.
+        df$rate     <- fix_peak_flatten(df$rate,     df$age)
+        df$rate_raw <- fix_peak_flatten(df$rate_raw, df$age)
+      }
+      df
+    }) %>%
+    ungroup()
+  # Treatment C (and anything not switched on): no modification
+  transition_data <- bind_rows(
+    transition_data %>% filter(!cause %in% flatten_causes),
+    flattened %>% select(all_of(names(transition_data)))
+  )
+  rm(flattened)
+}
 
 message("Post-processing complete.")
 
@@ -891,7 +933,7 @@ peak_flatten_audit <- transition_data %>%
   arrange(desc(mean_pct_shift))
 
 message("Section 6 effect on rate_raw at ages 85+:")
-print(peak_flatten_audit, n = Inf)
+if (nrow(peak_flatten_audit) == 0) message("  none (no cause modified)") else print(peak_flatten_audit, n = Inf)
 
 rm(transition_data_prefix)
 
@@ -1083,12 +1125,20 @@ message("Wrote ", RATES_FILE)
 # reads it there) and is overwritten on each run, so the transitions and the
 # PIFs they were calibrated with are also copied to processed/versions/, named
 # after the run, the RR folder and the date:
-#   health_transitions_manchester_<RUN_NAME>_<REF_SCENARIO>_<ddmmyy>.csv
-#   pifs_reference_<RUN_NAME>_<REF_SCENARIO>_<ddmmyy>.csv
-# A re-run on the same day replaces that day's copies.
+# after the run, the RR folder, the date and the section 6 settings:
+#   health_transitions_manchester_<RUN_NAME>_<REF_SCENARIO>_<ddmmyy>_<flat>.csv
+#   pifs_reference_<RUN_NAME>_<REF_SCENARIO>_<ddmmyy>_<flat>.csv
+# where <flat> is "noflat" (nothing flattened), "diab80" (diabetes from 80),
+# "peak" (PEAK_FLATTEN_CAUSES) or "peak_diab80" (both). Runs on the same day
+# with different settings are kept side by side; the same settings again
+# replace that day's copy.
 VERSIONS_DIR <- file.path(HEALTH_PROCESSED, "versions")
 dir.create(VERSIONS_DIR, recursive = TRUE, showWarnings = FALSE)
-version_tag <- paste(RR_TAG, format(Sys.Date(), "%d%m%y"), sep = "_")
+flat_tag <- paste(c(if (APPLY_PEAK_FLATTEN) "peak",
+                    if (APPLY_DIABETES_FLATTEN) paste0("diab", DIABETES_FLATTEN_FROM)),
+                  collapse = "_")
+if (flat_tag == "") flat_tag <- "noflat"
+version_tag <- paste(RR_TAG, format(Sys.Date(), "%d%m%y"), flat_tag, sep = "_")
 version_files <- c(
   file.path(VERSIONS_DIR, paste0("health_transitions_manchester_", version_tag, ".csv")),
   file.path(VERSIONS_DIR, paste0("pifs_reference_", version_tag, ".csv"))
