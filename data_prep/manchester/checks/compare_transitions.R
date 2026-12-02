@@ -31,11 +31,17 @@ suppressPackageStartupMessages({
 })
 source(here("config/run_config.R"))   # HEALTH_PROCESSED, RATES_FILE, rr_file(), read_pp_rr(), ZONES_FILE
 
-# Versions to compare, oldest first (label = file name in manchester/health/processed)
+# Versions to compare, oldest first (label = file name in manchester/health/processed).
+# Dated copies saved by transitions_calibration.R are in processed/versions/:
+# add them as e.g.  dec02 = "versions/health_transitions_manchester_261126_normalisation_latest_base_021226.csv"
+# The current run's file (config/run_config.R) is overwritten each time
+# transitions_calibration.R runs, so it is labelled with the date it was written.
+current_label <- if (file.exists(RATES_FILE))
+  paste0("current_", format(file.mtime(RATES_FILE), "%d%m%y")) else "current"
 FILES <- c(
   aug07 = "health_transitions_manchester_07082026.csv",
   aug28 = "health_transitions_manchester_280826.csv",
-  dec01 = basename(RATES_FILE)              # the current run (config/run_config.R)
+  setNames(basename(RATES_FILE), current_label)
 )
 OUT <- file.path(HEALTH_PROCESSED, "comparison")
 dir.create(OUT, showWarnings = FALSE, recursive = TRUE)

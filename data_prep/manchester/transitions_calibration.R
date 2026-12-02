@@ -1079,6 +1079,26 @@ write_csv(pif_by_imd_summary,
 write_csv(transition_data, RATES_FILE)
 message("Wrote ", RATES_FILE)
 
+# Keep a dated copy of every version. RATES_FILE keeps its name (the Java model
+# reads it there) and is overwritten on each run, so the transitions and the
+# PIFs they were calibrated with are also copied to processed/versions/, named
+# after the run, the RR folder and the date:
+#   health_transitions_manchester_<RUN_NAME>_<REF_SCENARIO>_<ddmmyy>.csv
+#   pifs_reference_<RUN_NAME>_<REF_SCENARIO>_<ddmmyy>.csv
+# A re-run on the same day replaces that day's copies.
+VERSIONS_DIR <- file.path(HEALTH_PROCESSED, "versions")
+dir.create(VERSIONS_DIR, recursive = TRUE, showWarnings = FALSE)
+version_tag <- paste(RR_TAG, format(Sys.Date(), "%d%m%y"), sep = "_")
+version_files <- c(
+  file.path(VERSIONS_DIR, paste0("health_transitions_manchester_", version_tag, ".csv")),
+  file.path(VERSIONS_DIR, paste0("pifs_reference_", version_tag, ".csv"))
+)
+copied <- file.copy(c(RATES_FILE, PIFS_FILE), version_files, overwrite = TRUE)
+if (!all(copied)) warning("Could not save the dated copy: ",
+                          paste(version_files[!copied], collapse = ", "), call. = FALSE)
+message("Saved dated copies in ", VERSIONS_DIR, ":\n  ",
+        paste(basename(version_files[copied]), collapse = "\n  "))
+
 ## Check expected number of lsoas (should be)
 
 dplyr::n_distinct(transition_data$lsoa21cd)
