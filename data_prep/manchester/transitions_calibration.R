@@ -648,7 +648,18 @@ stopifnot(sum(is.na(transition_data$rate)) == 0)
 # Applied to BOTH rate (calibrated) and rate_raw independently.
 # ============================================================
 
-# Diseases receiving the peak-flatten fix (Treatment B).
+# ---- Switch for Treatment B --------------------------------------------
+# FALSE: no cause is flattened; every rate keeps the shape of its GBD North
+#        West curve at the oldest ages (as disaggregated in
+#        health_data_Manchester.Rmd), and section 6 changes nothing.
+# TRUE : flatten the causes in PEAK_FLATTEN_CAUSES after their peak, and
+#        diabetes from DIABETES_FLATTEN_FROM (both kept below for reference).
+# Turned off 2026-12-02: the flattening raised rates at 85+ well above GBD
+# (diabetes +90-95%, myeloid leukaemia +52-60%, breast +18-38%, colon and lung
+# +6-21%), more than the case for it as a sparse-count artefact supports.
+APPLY_PEAK_FLATTEN <- FALSE
+
+# Diseases receiving the peak-flatten fix (Treatment B), when switched on.
 # Derived from the gbdp.csv diagnostic above, not from expectation.
 # Figures in comments are pct decline from peak band to 95+, by sex.
 PEAK_FLATTEN_CAUSES <- c(
@@ -819,19 +830,24 @@ fix_peak_flatten <- function(vals, ages, min_peak_age = 70L, from_age = NA_integ
 
 message("Applying post-processing rate fixes ...")
 message("  Treatment A (NDA ramp):    WITHDRAWN -- no causes")
-message("  Treatment B (peak-flatten): ", paste(PEAK_FLATTEN_CAUSES, collapse = ", "))
-if (!is.na(DIABETES_FLATTEN_FROM)) {
-  message("  Treatment B (diabetes):     flattened from age ", DIABETES_FLATTEN_FROM)
+if (APPLY_PEAK_FLATTEN) {
+  message("  Treatment B (peak-flatten): ", paste(PEAK_FLATTEN_CAUSES, collapse = ", "))
+  if (!is.na(DIABETES_FLATTEN_FROM)) {
+    message("  Treatment B (diabetes):     flattened from age ", DIABETES_FLATTEN_FROM)
+  } else {
+    message("  Treatment B (diabetes):     disabled")
+  }
+  message("  Treatment C (no fix):      ", paste(NO_FIX_CAUSES, collapse = ", "))
 } else {
-  message("  Treatment B (diabetes):     disabled")
+  message("  Treatment B (peak-flatten): SWITCHED OFF (APPLY_PEAK_FLATTEN = FALSE) -- ",
+          "no cause is modified; rates keep their GBD shape at the oldest ages")
 }
-message("  Treatment C (no fix):      ", paste(NO_FIX_CAUSES, collapse = ", "))
 
 # Sanity check: every cause in the data is accounted for
 all_causes <- unique(transition_data$cause)
 unaccounted <- setdiff(all_causes,
                        c(PEAK_FLATTEN_CAUSES, NO_FIX_CAUSES, "diabetes"))
-if (length(unaccounted) > 0) {
+if (APPLY_PEAK_FLATTEN && length(unaccounted) > 0) {
   warning("The following causes are not assigned to any treatment in section 6 ",
           "and will receive NO fix by default. Add them to PEAK_FLATTEN_CAUSES ",
           "or NO_FIX_CAUSES as appropriate: ",
@@ -844,7 +860,7 @@ if (length(unaccounted) > 0) {
 transition_data_prefix <- transition_data %>%
   select(lsoa21cd, sex, cause, age, rate_prefix = rate, rate_raw_prefix = rate_raw)
 
-transition_data <- transition_data %>%
+if (APPLY_PEAK_FLATTEN) transition_data <- transition_data %>%
   group_by(lsoa21cd, sex, cause) %>%
   group_modify(~ {
     df <- .x %>% arrange(age)
@@ -891,7 +907,7 @@ peak_flatten_audit <- transition_data %>%
   arrange(desc(mean_pct_shift))
 
 message("Section 6 effect on rate_raw at ages 85+:")
-print(peak_flatten_audit, n = Inf)
+if (nrow(peak_flatten_audit) == 0) message("  none (no cause modified)") else print(peak_flatten_audit, n = Inf)
 
 rm(transition_data_prefix)
 
