@@ -166,6 +166,7 @@ for (scen in SCENARIOS_TO_RUN) {
   check_pifs(pifs, scen)
 
   pifs$run_name <- RUN_NAME       # provenance, checked by transitions_calibration.R
+  pifs$rr_file  <- in_path        # the RR file the PIFs come from (also checked)
   write_csv(pifs, out_path)
   out_paths <- c(out_paths, out_path)
 

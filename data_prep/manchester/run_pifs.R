@@ -25,5 +25,6 @@ message("Run ", RUN_NAME, ": reading ", ref_rr)
 pifs <- calculate_pif(read_pp_rr(ref_rr, cols = c("id", "age", "gender", "zone"), rr = TRUE),
                       BASE_PREVALENCE_FILE)
 pifs$run_name <- RUN_NAME                  # provenance, checked by transitions_calibration.R
+pifs$rr_file  <- ref_rr                    # the RR file the PIFs come from (also checked)
 write_csv(pifs, PIFS_FILE)
 message("Wrote ", nrow(pifs), " rows to ", PIFS_FILE)

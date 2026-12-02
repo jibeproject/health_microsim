@@ -9,8 +9,8 @@
 ## outputs/process_trips.R.)
 ##
 ## For a new run, change RUN_NAME, then re-run, in order:
-##   0. (once per synthetic population) data_prep/manchester/assign_prevalence.R,
-##      and set BASE_PREVALENCE_FILE below to the file it writes
+##   0. data_prep/manchester/assign_prevalence.R     diseases at the start, for the
+##      people of the reference RR file (written to BASE_PREVALENCE_FILE below)
 ##   1. data_prep/manchester/run_pifs.R                PIFs from the run's reference RRs
 ##   2. data_prep/manchester/transitions_calibration.R rates (rate = rate_raw x (1 - PAF))
 ##   3. engine/run_microsim.R                          microsimulation
@@ -54,9 +54,11 @@ HEALTH_PROCESSED <- here("manchester/health/processed")
 PIFS_FILE  <- file.path(HEALTH_PROCESSED, paste0("pifs_reference_", RUN_NAME, ".csv"))                 # run_pifs.R
 RATES_FILE <- file.path(HEALTH_PROCESSED, paste0("health_transitions_manchester_", RUN_NAME, ".csv"))  # transitions_calibration.R
 
-# Diseases at the start, per person (data_prep/manchester/assign_prevalence.R writes
-# base_prevalence_id_clean_<ddmmyy>.csv): set the date of the file to use. Read by
-# run_pifs.R and run_microsim.R, so the PIFs and the microsimulation start from the
-# same people with the same diseases. It depends on the synthetic population,
-# not on the Java run.
-BASE_PREVALENCE_FILE <- file.path(HEALTH_PROCESSED, "base_prevalence_id_clean_011226.csv")
+# Diseases at the start, per person, assigned to the people of the reference
+# RR file (rr_file(REF_SCENARIO)) by data_prep/manchester/assign_prevalence.R.
+# The name carries the run and the folder, so the baseline always belongs to
+# the RR file the PIFs and the microsimulation read: after changing RUN_NAME or
+# REF_SCENARIO, the file is missing (the PIFs stop) until assign_prevalence.R
+# has been re-run.
+RR_TAG <- paste(RUN_NAME, REF_SCENARIO, sep = "_")   # identifies the RR file
+BASE_PREVALENCE_FILE <- file.path(HEALTH_PROCESSED, paste0("base_prevalence_id_clean_", RR_TAG, ".csv"))

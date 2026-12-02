@@ -316,15 +316,13 @@ synth_pop_prev_long <- synth_pop_prev |> pivot_longer(
   group_by(id) %>%
   summarise(diseases = paste(diseases, collapse = " "), .groups = "drop")
 
-# Output path carries a date stamp; set it once here so a re-run does
-# not silently overwrite a previous vintage.
-OUT_DATE <- format(Sys.Date(), "%d%m%y")
-OUT_DIR  <- "manchester/health/processed/"
-dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
-write_csv(synth_pop_prev_long,
-          file.path(OUT_DIR, paste0("base_prevalence_id_clean_", OUT_DATE, ".csv")))
-message("wrote ", nrow(synth_pop_prev_long), " people with >=1 disease to ",
-        file.path(OUT_DIR, paste0("base_prevalence_id_clean_", OUT_DATE, ".csv")))
+# Output: BASE_PREVALENCE_FILE (config/run_config.R), named after the RR file
+# the population came from (base_prevalence_id_clean_<RUN_NAME>_<REF_SCENARIO>.csv),
+# which is the file the PIFs and the microsimulation read.
+dir.create(dirname(BASE_PREVALENCE_FILE), recursive = TRUE, showWarnings = FALSE)
+write_csv(synth_pop_prev_long, BASE_PREVALENCE_FILE)
+message("wrote ", nrow(synth_pop_prev_long), " people with >=1 disease (of ",
+        nrow(synth_pop), " in ", rr_file(REF_SCENARIO), ") to ", BASE_PREVALENCE_FILE)
 
 
 # ============================================================
