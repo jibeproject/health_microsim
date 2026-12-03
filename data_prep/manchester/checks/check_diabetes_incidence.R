@@ -24,11 +24,13 @@
 ##     the GBD incidence and prevalence curves do not agree with each other,
 ##     and diabetes prevalence will drift down in the microsimulation.
 ##
-##  4. UK GP-RECORD STUDIES, where published figures are at hand (UK_REF
-##     below; add rows, e.g. from Table 1 of the CPRD 2004-2021 preprint).
+##  4. UK GP RECORDS (CPRD), type 2 diabetes, both sexes, mean of 2018 and
+##     2019: incidence per 1,000 registered people (all person time, so it is
+##     compared with the model's new cases per 1,000 people) and prevalence,
+##     by 10-year band (Tables 1 and 2 of medRxiv 10.1101/2024.03.04.24303693).
 ##
 ## Out (manchester/health/processed/comparison/):
-##   diabetes_incidence_check.csv, diabetes_incidence_check.png
+##   diabetes_incidence_check.csv, diabetes_vs_cprd.csv, diabetes_incidence_check.png
 ## Run from the project folder after transitions_calibration.R. Needs the RR
 ## file (X: drive) for the population.
 ###############################################################################
@@ -41,18 +43,13 @@ source(here("config/run_config.R"))   # RATES_FILE, BASE_PREVALENCE_FILE, rr_fil
 OUT <- file.path(HEALTH_PROCESSED, "comparison")
 dir.create(OUT, showWarnings = FALSE, recursive = TRUE)
 
-# Published UK incidence of type 2 diabetes, per 1,000 person-years at risk.
-UK_REF <- rbind(
-  # THIN (GP records), 2000-2013; highest band 70-79, then 60-69, then 80-89.
-  # Reported in Kilvert & Fox 2017, Practical Diabetes, doi 10.1002/pdi.2117
-  data.table(source = "THIN 2000-13", sex = "male",   age_from = 70, age_to = 79, per_1000 = 12.7),
-  data.table(source = "THIN 2000-13", sex = "female", age_from = 70, age_to = 79, per_1000 = 10.3),
-  # CPRD (GP records), both sexes; highest band 65-74.
-  # medRxiv 10.1101/2024.03.04.24303693
-  data.table(source = "CPRD 2004",    sex = "male",   age_from = 65, age_to = 74, per_1000 = 12.80),
-  data.table(source = "CPRD 2004",    sex = "female", age_from = 65, age_to = 74, per_1000 = 12.80),
-  data.table(source = "CPRD 2021",    sex = "male",   age_from = 65, age_to = 74, per_1000 = 9.16),
-  data.table(source = "CPRD 2021",    sex = "female", age_from = 65, age_to = 74, per_1000 = 9.16)
+# CPRD, type 2 diabetes, both sexes: mean of 2018 and 2019.
+# incidence per 1,000 registered people a year; prevalence per 100.
+CPRD <- data.table(
+  age_from  = c(25, 35, 45, 55, 65, 75, 85),
+  age_to    = c(34, 44, 54, 64, 74, 84, 100),
+  inc_1000  = c(1.03 + 1.05, 2.89 + 3.02, 5.85 + 6.01, 8.04 + 8.30, 8.70 + 8.96, 8.78 + 8.87, 6.81 + 7.20) / 2,
+  prev_pct  = c(0.49 + 0.51, 1.90 + 1.93, 5.16 + 5.28, 10.14 + 10.24, 15.11 + 15.41, 19.79 + 19.79, 18.05 + 18.67) / 2
 )
 
 # ---- People: age, sex, LSOA21, diabetes at the start ----
@@ -115,36 +112,48 @@ message(sprintf("\nExpected new diabetes cases a year: %s in all (%s at 80+)",
                 format(round(sum(tot$new_cases)), big.mark = ","),
                 format(round(tot[old == "80+", new_cases]), big.mark = ",")))
 
-message("\nUK GP-record studies (per 1,000 person-years at risk):")
-print(UK_REF)
-for (i in seq_len(nrow(UK_REF))) {
-  ref <- UK_REF[i]
-  m <- tab[sex == ref$sex & band >= ref$age_from & band + 4L <= ref$age_to,
-           1000 * sum(new_cases) / sum(people * (1 - prevalence))]
-  message(sprintf("  %-13s %-6s %d-%d: published %5.2f, model %5.2f (model / published = %.2f)",
-                  ref$source, ref$sex, ref$age_from, ref$age_to, ref$per_1000, m, m / ref$per_1000))
-}
+# ---- Against CPRD, by its 10-year bands, both sexes ----
+cmp <- rbindlist(lapply(seq_len(nrow(CPRD)), function(i) {
+  b <- CPRD[i]
+  x <- pop[!is.na(rate_raw) & age >= b$age_from & age <= b$age_to]
+  data.table(age_band = if (b$age_to >= 100) paste0(b$age_from, "+") else paste0(b$age_from, "-", b$age_to),
+             model_new_per_1000 = round(1000 * sum(x$rate_raw[!x$diabetes]) / nrow(x), 2),
+             cprd_inc_per_1000  = round(b$inc_1000, 2),
+             model_prev_pct     = round(100 * mean(x$diabetes), 1),
+             cprd_prev_pct      = round(b$prev_pct, 1))
+}))
+cmp[, `:=`(inc_model_over_cprd = round(model_new_per_1000 / cprd_inc_per_1000, 2),
+           prev_model_over_cprd = round(model_prev_pct / cprd_prev_pct, 2))]
+fwrite(cmp, file.path(OUT, "diabetes_vs_cprd.csv"))
+message("\nModel vs CPRD (UK GP records, 2018-19), both sexes. Incidence: new cases a year")
+message("per 1,000 people (CPRD's denominator is all registered people); prevalence: % at the start.")
+print(cmp)
 
-# ---- Plot ----
-lines <- melt(tab[band >= 30L], id.vars = c("sex", "band"),
-              measure.vars = c("per_1000_at_risk", "implied_min_per_1000"),
-              variable.name = "what", value.name = "per_1000")
-lines[, what := factor(what, c("per_1000_at_risk", "implied_min_per_1000"),
-                       c("Model incidence (rate_raw), per 1,000 at risk",
-                         "Minimum incidence implied by the rise in prevalence"))]
-ref_pts <- UK_REF[, .(sex, band_mid = (age_from + age_to + 1) / 2, x0 = age_from, x1 = age_to + 1,
-                      per_1000, source)]
+# ---- Plot: incidence and prevalence, model by sex vs CPRD (both sexes) ----
+tab[, `:=`(new_per_1000_pop = 1000 * new_cases / people,
+           implied_min_per_1000_pop = implied_min_per_1000 * (1 - prevalence))]
+inc_l <- melt(tab[band >= 30L], id.vars = c("sex", "band"),
+              measure.vars = c("new_per_1000_pop", "implied_min_per_1000_pop"),
+              variable.name = "what", value.name = "value")
+inc_l[, what := factor(what, levels = c("new_per_1000_pop", "implied_min_per_1000_pop"),
+                       labels = c("Model", "Minimum implied by the rise in prevalence"))]
+inc_l[, panel := "Incidence: new cases per 1,000 people a year"]
+prev_l <- tab[band >= 30L, .(sex, band, what = factor("Model", levels = levels(inc_l$what)),
+                             value = 100 * prevalence, panel = "Prevalence at the start, %")]
+ln <- rbind(inc_l, prev_l)[!is.na(value)]
+seg <- rbind(CPRD[age_from >= 25, .(x0 = age_from, x1 = pmin(age_to, 95) + 1, value = inc_1000,
+                                    panel = "Incidence: new cases per 1,000 people a year")],
+             CPRD[age_from >= 25, .(x0 = age_from, x1 = pmin(age_to, 95) + 1, value = prev_pct,
+                                    panel = "Prevalence at the start, %")])
 p <- ggplot() +
-  geom_line(data = lines[!is.na(per_1000)], aes(band + 2.5, per_1000, colour = what), linewidth = 0.9) +
-  geom_point(data = lines[!is.na(per_1000)], aes(band + 2.5, per_1000, colour = what), size = 1.3) +
-  geom_segment(data = ref_pts, aes(x = x0, xend = x1, y = per_1000, yend = per_1000, linetype = source),
-               colour = "black", linewidth = 0.7) +
-  facet_wrap(~ sex) +
-  scale_colour_manual(values = c("#2c7fb8", "#d95f0e")) +
-  labs(x = "Age", y = "Diabetes incidence per 1,000 a year", colour = NULL,
-       linetype = "UK GP-record studies",
-       title = "Diabetes incidence by age: model vs prevalence and UK GP records",
-       subtitle = "2021 synthetic population; model from the current transitions file (RATES_FILE)") +
-  theme_minimal(base_size = 10) + theme(legend.position = "bottom", legend.box = "vertical")
-ggsave(file.path(OUT, "diabetes_incidence_check.png"), p, width = 11, height = 6, dpi = 150, bg = "white")
-message("\nWritten to ", OUT, ": diabetes_incidence_check.csv, diabetes_incidence_check.png")
+  geom_segment(data = seg, aes(x = x0, xend = x1, y = value, yend = value),
+               colour = "black", linewidth = 0.8) +
+  geom_line(data = ln, aes(band + 2.5, value, colour = sex, linetype = what), linewidth = 0.8) +
+  facet_wrap(~ panel, scales = "free_y") +
+  scale_colour_manual(values = c(female = "#d95f0e", male = "#2c7fb8")) +
+  labs(x = "Age", y = NULL, colour = "Model, by sex", linetype = NULL,
+       title = "Diabetes by age: model vs UK GP records",
+       subtitle = "Black: CPRD 2018-19, both sexes, by 10-year band. Model: 2021 synthetic population, current transitions file") +
+  theme_minimal(base_size = 10) + theme(legend.position = "bottom")
+ggsave(file.path(OUT, "diabetes_incidence_check.png"), p, width = 12, height = 5.5, dpi = 150, bg = "white")
+message("\nWritten to ", OUT, ": diabetes_incidence_check.csv, diabetes_vs_cprd.csv, diabetes_incidence_check.png")

@@ -81,6 +81,34 @@ prevalence <- prevalence_raw %>%
 # it is the fastest way to notice if the upstream file ever switches
 # back to reporting a hazard, in which case these numbers collapse
 # toward zero and the causes below stop being high-prevalence ones.
+# Diabetes at older ages: GBD North West prevalence falls after 75-80 and
+# leaves too few people with diabetes at 80+ (9.5% of them, against 15.3% in
+# the National Diabetes Audit). From age 60, prevalence does not fall below
+# the UK GP-record (CPRD) age pattern, scaled to GBD's level at 55-64 in each
+# LSOA11 and sex (functions/diabetes_uk_shape.R). Keep this switch the same as
+# APPLY_DIABETES_UK_SHAPE in transitions_calibration.R.
+APPLY_DIABETES_UK_SHAPE_PREV <- TRUE
+if (APPLY_DIABETES_UK_SHAPE_PREV) {
+  source(here("data_prep/manchester/functions/diabetes_uk_shape.R"))   # diabetes_uk_floor(), CPRD ratios
+  before <- prevalence %>% filter(cause == "diabetes", age >= 60) %>%
+    group_by(sex, ages = cut(age, c(59, 69, 79, 89, Inf), c("60-69", "70-79", "80-89", "90+"))) %>%
+    summarise(gbd = mean(prob), .groups = "drop")
+  prevalence <- prevalence %>%
+    group_by(location_code, sex, cause) %>%
+    mutate(prob = if (first(cause) == "diabetes")
+      pmin(diabetes_uk_floor(prob, age, DIAB_UK_PREV_RATIO), 0.99) else prob) %>%
+    ungroup()
+  after <- prevalence %>% filter(cause == "diabetes", age >= 60) %>%
+    group_by(sex, ages = cut(age, c(59, 69, 79, 89, Inf), c("60-69", "70-79", "80-89", "90+"))) %>%
+    summarise(uk_shape = mean(prob), .groups = "drop")
+  message("Diabetes prevalence with the UK age pattern from 60 (mean over LSOAs and ages):")
+  print(as.data.frame(inner_join(before, after, by = c("sex", "ages")) %>%
+    mutate(gbd_pct = round(100 * gbd, 1), uk_shape_pct = round(100 * uk_shape, 1),
+           pct_change = round(100 * (uk_shape / gbd - 1), 1)) %>%
+    select(sex, ages, gbd_pct, uk_shape_pct, pct_change)), row.names = FALSE)
+  rm(before, after)
+}
+
 message("effect of dropping 1 - exp(-rate), by cause (max shortfall at ",
         "the top of each gradient):")
 print(as.data.frame(
