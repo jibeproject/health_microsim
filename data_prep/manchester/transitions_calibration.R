@@ -663,17 +663,23 @@ stopifnot(sum(is.na(transition_data$rate)) == 0)
 # APPLY_DIABETES_UK_SHAPE
 #   TRUE : from age 60, diabetes incidence does not fall below the UK
 #          GP-record (CPRD) age pattern, scaled to GBD's level at 55-64
-#          (functions/diabetes_uk_shape.R). On since 2026-12-03: GBD North
-#          West falls far more steeply after 60-64 than CPRD, and the
-#          starting prevalence it implies has too few people with diabetes at
-#          80+ (9.5% of them, vs 15.3% in the National Diabetes Audit).
-#          assign_prevalence.R applies the same to prevalence.
+#          (functions/diabetes_uk_shape.R).
+#   OFF since 2026-12-03, after checks/check_diabetes_incidence.R: GBD's
+#   diabetes incidence and prevalence agree with each other (the incidence
+#   is what GBD's rise in prevalence needs), and GBD prevalence keeps the
+#   CPRD shape at older ages (it falls only ~13% from 70-79 to 90+). GBD
+#   prevalence includes undiagnosed diabetes, so its incidence is onset;
+#   CPRD incidence counts diagnoses, including long-standing undiagnosed
+#   diabetes that GBD already counts as prevalent. Adding the CPRD pattern
+#   would count those people twice. GBD's level is ~0.5-0.6 of CPRD
+#   incidence: report this in the methods.
 # APPLY_DIABETES_FLATTEN
 #   TRUE : diabetes is held flat from DIABETES_FLATTEN_FROM (see below);
 #          used 2026-12-02 only.
-# Both FALSE: diabetes keeps its GBD shape.
+# Both FALSE (the setting): diabetes keeps its GBD shape, like every other
+# disease, and section 6 changes nothing.
 APPLY_PEAK_FLATTEN      <- FALSE
-APPLY_DIABETES_UK_SHAPE <- TRUE
+APPLY_DIABETES_UK_SHAPE <- FALSE
 APPLY_DIABETES_FLATTEN  <- FALSE
 if (APPLY_DIABETES_UK_SHAPE && APPLY_DIABETES_FLATTEN)
   stop("Set only one of APPLY_DIABETES_UK_SHAPE and APPLY_DIABETES_FLATTEN.", call. = FALSE)
