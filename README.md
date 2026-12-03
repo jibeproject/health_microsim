@@ -31,6 +31,8 @@ Run every script from the project folder (open `health_microsim.Rproj`). Paths i
 
 File names carry the run's name, so a step fails (file not found) instead of silently using another run's file.
 
+Diabetes at older ages: GBD North West falls far more steeply after 60-64 than UK GP records, so from age 60 diabetes incidence (`transitions_calibration.R`, `APPLY_DIABETES_UK_SHAPE`) and starting prevalence (`assign_prevalence.R`, `APPLY_DIABETES_UK_SHAPE_PREV`) do not fall below the CPRD age pattern, scaled to GBD's level at 55-64 (`data_prep/manchester/functions/diabetes_uk_shape.R`). `data_prep/manchester/checks/check_diabetes_incidence.R` compares the result with CPRD.
+
 The app's health and exposure data follow the same `RUN_NAME`: `outputs/process_all_data.R` reads the run's `processed/` folder (set `SRC_FILE` there to the run's all_data parquet) and `outputs/process_exp.R` its `microData/` folder. Trips do not: `outputs/process_trips.R` reads the travel model runs in `scenOutput/<scenario>/2021/` and must be updated by hand if trips are re-run (see the note at its top).
 
 ## The microsimulation engine
