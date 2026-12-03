@@ -81,13 +81,14 @@ prevalence <- prevalence_raw %>%
 # it is the fastest way to notice if the upstream file ever switches
 # back to reporting a hazard, in which case these numbers collapse
 # toward zero and the causes below stop being high-prevalence ones.
-# Diabetes at older ages: GBD North West prevalence falls after 75-80 and
-# leaves too few people with diabetes at 80+ (9.5% of them, against 15.3% in
-# the National Diabetes Audit). From age 60, prevalence does not fall below
-# the UK GP-record (CPRD) age pattern, scaled to GBD's level at 55-64 in each
-# LSOA11 and sex (functions/diabetes_uk_shape.R). Keep this switch the same as
-# APPLY_DIABETES_UK_SHAPE in transitions_calibration.R.
-APPLY_DIABETES_UK_SHAPE_PREV <- TRUE
+# Diabetes at older ages: optional floor from age 60 at the UK GP-record
+# (CPRD) age pattern, scaled to GBD's level at 55-64 in each LSOA11 and sex
+# (functions/diabetes_uk_shape.R). OFF since 2026-12-03: GBD prevalence
+# already keeps the CPRD shape at older ages (men 23.3% at 70-79, 22.9% at
+# 80-89, 20.0% at 90+), and the floor multiplied GBD's higher level (it
+# includes undiagnosed diabetes) to ~30% in men at 80+. Keep this switch the
+# same as APPLY_DIABETES_UK_SHAPE in transitions_calibration.R.
+APPLY_DIABETES_UK_SHAPE_PREV <- FALSE
 if (APPLY_DIABETES_UK_SHAPE_PREV) {
   source(here("data_prep/manchester/functions/diabetes_uk_shape.R"))   # diabetes_uk_floor(), CPRD ratios
   before <- prevalence %>% filter(cause == "diabetes", age >= 60) %>%
