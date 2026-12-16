@@ -106,8 +106,8 @@ label_scen <- function(x) {
 # Raw scenario values in canonical order, for pickers and column sorting.
 order_scen_raw <- function(x) x[order(match(x, SCEN_ORDER_RAW, nomatch = 99L))]
 
-# "coronary_heart_disease" -> "Coronary heart disease"; keeps the death labels
-# that are already human-readable untouched.
+# "coronary_heart_disease" -> "Coronary heart disease"; "dead_car" -> "Death
+# (car)" (death_values, below). Labels already human-readable are kept.
 label_cause <- function(x) {
   x <- as.character(x)
   out <- gsub("_", " ", x)
@@ -116,7 +116,8 @@ label_cause <- function(x) {
   out <- gsub("\\bCopd\\b", "COPD", out)
   out <- gsub("\\bNdvi\\b", "NDVI", out)
   # already-formatted labels such as "Death (car)" pass through unchanged
-  ifelse(grepl("^Death \\(", x) | grepl("^[A-Z]", x), x, out)
+  out <- ifelse(grepl("^Death \\(", x) | grepl("^[A-Z]", x), x, out)
+  ifelse(x %in% death_values, names(death_values)[match(x, death_values)], out)
 }
 
 # Exposure variable names -> readable labels. Unrecognised names fall through

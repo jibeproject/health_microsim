@@ -318,14 +318,14 @@ deaths_agegroup_cycle_raw     <- inc_death_all |> group_by(scen, cycle, agegroup
 # app can append them to the diseases/injuries metric. All-cause "dead" is
 # deliberately excluded here -- it has its own metric, and mixing the two would
 # double-count.
-INJURY_DEATH_LABELS <- c("dead_car"  = "Death (car)",
-                         "dead_bike" = "Death (cyclist)",
-                         "dead_walk" = "Death (pedestrian)")
+# `cause` keeps the raw codes, like every other cause: the app filters on them
+# and turns them into "Death (car)" etc. only for display (label_cause()).
+INJURY_DEATH_CAUSES <- c("dead_car", "dead_bike", "dead_walk")
 
 deaths_injury_of <- function(grp) {
   inc_death |>
-    filter(value %in% names(INJURY_DEATH_LABELS)) |>
-    mutate(cause = unname(INJURY_DEATH_LABELS[value])) |>
+    filter(value %in% INJURY_DEATH_CAUSES) |>
+    rename(cause = value) |>
     group_by(across(all_of(c("scen", "cycle", "cause", grp)))) |>
     summarise(value = dplyr::n(), .groups = "drop") |>
     diff_vs_reference(by = c("cause", grp))
@@ -353,15 +353,17 @@ deaths_imd     <- diff_vs_reference(deaths_imd_raw,   by = "imd10")
 deaths_agegroup_cycle  <- diff_vs_reference(deaths_agegroup_cycle_raw,   by = "agegroup_cycle")
 
 
+# Road deaths are left out of the tables the app shows (overall, gender, lad,
+# imd): it appends deaths_injury_* to them, so they would be counted twice.
 diseases_overall <- diff_vs_reference(diseases_all_cycle, by = "cause")
 diseases_gender  <- incidence |>
-  filter(!value %in% c("dead","healthy","null")) |>
+  filter(!grepl("dead|healthy|null", value)) |>
   rename(cause = value) |> 
   group_by(cause, scen, cycle, gender) |> 
   summarise(value = dplyr::n(), .groups = "drop") |>
   diff_vs_reference(by = c("gender", "cause"))
 diseases_lad     <- incidence |>
-  filter(!value %in% c("dead","healthy","null")) |>
+  filter(!grepl("dead|healthy|null", value)) |>
   rename(cause = value) |> 
   group_by(cause, scen, cycle, ladnm) |> summarise(value = dplyr::n(), .groups = "drop") |>
   diff_vs_reference(by = c("ladnm", "cause"))
@@ -371,7 +373,7 @@ diseases_agegroup_cycle     <- incidence |>
   group_by(cause, scen, cycle, agegroup_cycle) |> summarise(value = dplyr::n(), .groups = "drop") |>
   diff_vs_reference(by = c("agegroup_cycle", "cause"))
 diseases_imd     <- incidence |>
-  filter(!value %in% c("dead","healthy","null")) |>
+  filter(!grepl("dead|healthy|null", value)) |>
   rename(cause = value) |> 
   group_by(cause, scen, cycle, imd10) |> summarise(value = dplyr::n(), .groups = "drop") |>
   diff_vs_reference(by = c("imd10", "cause"))
