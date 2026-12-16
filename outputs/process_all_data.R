@@ -154,16 +154,33 @@ AGE_LEVELS <- c("0-4","5-9","10-14","15-19","20-24","25-29","30-34","35-39",
 
 
 
-diff_vs_reference <- function(df, by = character(0), value_col = "value") {
-  ref <- df |>
+# Difference from the reference scenario, per cycle and group.
+# The counts come from summarise(n()), which gives no row (not a 0) when a group
+# has no events. Every scenario x cycle x group combination is therefore filled
+# in with 0 first: otherwise a cycle with no events in the scenario or in the
+# reference is lost, and differences in rare events (e.g. road deaths by area)
+# are understated. `cycles` and `scens` default to those in people_raw (below),
+# so cycles with no events in any scenario are included too.
+diff_vs_reference <- function(df, by = character(0), value_col = "value",
+                              cycles = ALL_CYCLES, scens = ALL_SCENS) {
+  df <- ungroup(df)
+  if (!"reference" %in% scens) stop("No 'reference' scenario in the data.")
+  if (anyDuplicated(df[c("scen", "cycle", by)]))
+    stop("diff_vs_reference(): more than one row per scenario, cycle and group.")
+  grid <- tidyr::expand_grid(scen = scens, cycle = cycles)
+  if (length(by)) grid <- tidyr::expand_grid(grid, distinct(df[by]))
+  full <- left_join(grid, df[c("scen", "cycle", by, value_col)],
+                    by = c("scen", "cycle", by))
+  full[[value_col]][is.na(full[[value_col]])] <- 0
+  ref <- full |>
     filter(scen == "reference") |>
-    rename(value_ref = !!rlang::sym(value_col)) |>
+    rename(value_ref = all_of(value_col)) |>
     select(cycle, all_of(by), value_ref)
-  df |>
+  full |>
     filter(scen != "reference") |>
     left_join(ref, by = c("cycle", by)) |>
     mutate(diff = .data[[value_col]] - value_ref) |>
-    select(scen, cycle, all_of(by), diff, value_ref, .data[[value_col]] )
+    select(scen, cycle, all_of(by), diff, value_ref, all_of(value_col))
 }
 
 
@@ -215,6 +232,18 @@ people_raw <- all_data |>
   summarise(pop = n_distinct(id[!grepl("dead|null", value)]), .groups = "drop") |> 
   left_join(lads_db, by = "ladcd") |> 
   collect()
+
+# Every scenario and cycle in the data, for diff_vs_reference(). It counts a
+# missing combination as 0 events, which is only right if every scenario has
+# every cycle, so stop if one is incomplete.
+ALL_SCENS  <- sort(unique(people_raw$scen))
+ALL_CYCLES <- sort(unique(people_raw$cycle))
+scen_cycles <- distinct(people_raw, scen, cycle)
+if (nrow(scen_cycles) != length(ALL_SCENS) * length(ALL_CYCLES))
+  stop("Some scenarios do not have every cycle: ",
+       paste(sprintf("%s has %d of %d", ALL_SCENS,
+                     as.integer(table(factor(scen_cycles$scen, ALL_SCENS))),
+                     length(ALL_CYCLES)), collapse = ", "))
 
 people_overall <- people_raw |>
   group_by(agegroup_cycle, scen, cycle) |>
