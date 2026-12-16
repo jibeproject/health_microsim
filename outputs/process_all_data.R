@@ -555,9 +555,18 @@ calc_asr <- function(data_cases, causes, people, ref_weights,
       filter(value == cause, cycle >= min_cycle) |>
       group_by(across(all_of(all_group_cols))) |>
       summarise(cases = dplyr::n(), .groups = "drop")
-    crude_rates <- crude_counts |>
-      left_join(pop_counts, by = all_group_cols) |>
-      mutate(crude_rate = if_else(pop > 0, cases / pop * 1e5, NA_real_)) |>
+    if (!nrow(crude_counts)) return(NULL)
+    # Start from the population, so that a cycle with people but no cases has a
+    # rate of 0. Without those rows the average over avg_cycles would be taken
+    # only over the cycles with cases, which overstates rare causes (e.g. road
+    # deaths). Groups with no cases in any scenario or cycle (e.g. endometrial
+    # cancer in men) are still left out.
+    pop_cause <- if (length(group_vars))
+      semi_join(pop_counts, crude_counts, by = group_vars) else pop_counts
+    crude_rates <- pop_cause |>
+      left_join(crude_counts, by = all_group_cols) |>
+      mutate(cases = dplyr::coalesce(cases, 0L),
+             crude_rate = if_else(pop > 0, cases / pop * 1e5, NA_real_)) |>
       filter(!is.na(crude_rate))
     std_rates <- crude_rates |>
       left_join(ref_weights, by = join_vars) |>
@@ -653,9 +662,9 @@ calc_age_specific <- function(data_cases, causes, people, group_vars = character
       group_by(across(all_of(group_cols))) |>
       summarise(cases = dplyr::n(), .groups = "drop")
     # Drive the join from the population side so bands with a denominator but
-    # no cases return a rate of 0 rather than vanishing from the output. (In
-    # calc_asr() the missing rows were harmless -- they contribute 0 to the
-    # sum -- but here they would appear as gaps in the by-age series.)
+    # no cases return a rate of 0 rather than vanishing from the output (as in
+    # calc_asr()): they would be gaps in the by-age series, and would be left
+    # out of the average over cycles.
     per_cycle <- pop_counts |>
       left_join(case_counts, by = group_cols) |>
       mutate(cases = dplyr::coalesce(cases, 0L),
