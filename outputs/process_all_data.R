@@ -194,14 +194,18 @@ incidence_all <- all_data |>
   ungroup() |>
   collect()
 
+# Depression can remit and come back, so every episode counts as a new case, not
+# only the first. Only the depression rows are read, so a remission shows up as a
+# gap in the cycles: an episode starts at the person's first depression row, or
+# when their previous one is more than one cycle earlier.
+# (A remission and relapse within one cycle cannot be seen in annual data.)
 incidence_depression <- all_data |>
   filter(value == "depression") |>
-  arrange(id, scen, cycle) |>
   group_by(id, scen) |>
-  # arrow::to_duckdb() |>
-  mutate(is_new = is.na(lag(value)) | lag(value) != "depression") |>
-  filter(is_new) |>
-  ungroup() |> 
+  mutate(prev_cycle = lag(cycle, order_by = cycle)) |>
+  ungroup() |>
+  filter(is.na(prev_cycle) | cycle - prev_cycle > 1) |>
+  select(-prev_cycle) |>
   collect()
 
 incidence_deaths <- all_data |> filter(grepl("dead", value)) |> collect()
