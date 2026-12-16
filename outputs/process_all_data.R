@@ -154,16 +154,33 @@ AGE_LEVELS <- c("0-4","5-9","10-14","15-19","20-24","25-29","30-34","35-39",
 
 
 
-diff_vs_reference <- function(df, by = character(0), value_col = "value") {
-  ref <- df |>
+# Difference from the reference scenario, per cycle and group.
+# The counts come from summarise(n()), which gives no row (not a 0) when a group
+# has no events. Every scenario x cycle x group combination is therefore filled
+# in with 0 first: otherwise a cycle with no events in the scenario or in the
+# reference is lost, and differences in rare events (e.g. road deaths by area)
+# are understated. `cycles` and `scens` default to those in people_raw (below),
+# so cycles with no events in any scenario are included too.
+diff_vs_reference <- function(df, by = character(0), value_col = "value",
+                              cycles = ALL_CYCLES, scens = ALL_SCENS) {
+  df <- ungroup(df)
+  if (!"reference" %in% scens) stop("No 'reference' scenario in the data.")
+  if (anyDuplicated(df[c("scen", "cycle", by)]))
+    stop("diff_vs_reference(): more than one row per scenario, cycle and group.")
+  grid <- tidyr::expand_grid(scen = scens, cycle = cycles)
+  if (length(by)) grid <- tidyr::expand_grid(grid, distinct(df[by]))
+  full <- left_join(grid, df[c("scen", "cycle", by, value_col)],
+                    by = c("scen", "cycle", by))
+  full[[value_col]][is.na(full[[value_col]])] <- 0
+  ref <- full |>
     filter(scen == "reference") |>
-    rename(value_ref = !!rlang::sym(value_col)) |>
+    rename(value_ref = all_of(value_col)) |>
     select(cycle, all_of(by), value_ref)
-  df |>
+  full |>
     filter(scen != "reference") |>
     left_join(ref, by = c("cycle", by)) |>
     mutate(diff = .data[[value_col]] - value_ref) |>
-    select(scen, cycle, all_of(by), diff, value_ref, .data[[value_col]] )
+    select(scen, cycle, all_of(by), diff, value_ref, all_of(value_col))
 }
 
 
@@ -177,14 +194,18 @@ incidence_all <- all_data |>
   ungroup() |>
   collect()
 
+# Depression can remit and come back, so every episode counts as a new case, not
+# only the first. Only the depression rows are read, so a remission shows up as a
+# gap in the cycles: an episode starts at the person's first depression row, or
+# when their previous one is more than one cycle earlier.
+# (A remission and relapse within one cycle cannot be seen in annual data.)
 incidence_depression <- all_data |>
   filter(value == "depression") |>
-  arrange(id, scen, cycle) |>
   group_by(id, scen) |>
-  # arrow::to_duckdb() |>
-  mutate(is_new = is.na(lag(value)) | lag(value) != "depression") |>
-  filter(is_new) |>
-  ungroup() |> 
+  mutate(prev_cycle = lag(cycle, order_by = cycle)) |>
+  ungroup() |>
+  filter(is.na(prev_cycle) | cycle - prev_cycle > 1) |>
+  select(-prev_cycle) |>
   collect()
 
 incidence_deaths <- all_data |> filter(grepl("dead", value)) |> collect()
@@ -215,6 +236,18 @@ people_raw <- all_data |>
   summarise(pop = n_distinct(id[!grepl("dead|null", value)]), .groups = "drop") |> 
   left_join(lads_db, by = "ladcd") |> 
   collect()
+
+# Every scenario and cycle in the data, for diff_vs_reference(). It counts a
+# missing combination as 0 events, which is only right if every scenario has
+# every cycle, so stop if one is incomplete.
+ALL_SCENS  <- sort(unique(people_raw$scen))
+ALL_CYCLES <- sort(unique(people_raw$cycle))
+scen_cycles <- distinct(people_raw, scen, cycle)
+if (nrow(scen_cycles) != length(ALL_SCENS) * length(ALL_CYCLES))
+  stop("Some scenarios do not have every cycle: ",
+       paste(sprintf("%s has %d of %d", ALL_SCENS,
+                     as.integer(table(factor(scen_cycles$scen, ALL_SCENS))),
+                     length(ALL_CYCLES)), collapse = ", "))
 
 people_overall <- people_raw |>
   group_by(agegroup_cycle, scen, cycle) |>
@@ -285,14 +318,14 @@ deaths_agegroup_cycle_raw     <- inc_death_all |> group_by(scen, cycle, agegroup
 # app can append them to the diseases/injuries metric. All-cause "dead" is
 # deliberately excluded here -- it has its own metric, and mixing the two would
 # double-count.
-INJURY_DEATH_LABELS <- c("dead_car"  = "Death (car)",
-                         "dead_bike" = "Death (cyclist)",
-                         "dead_walk" = "Death (pedestrian)")
+# `cause` keeps the raw codes, like every other cause: the app filters on them
+# and turns them into "Death (car)" etc. only for display (label_cause()).
+INJURY_DEATH_CAUSES <- c("dead_car", "dead_bike", "dead_walk")
 
 deaths_injury_of <- function(grp) {
   inc_death |>
-    filter(value %in% names(INJURY_DEATH_LABELS)) |>
-    mutate(cause = unname(INJURY_DEATH_LABELS[value])) |>
+    filter(value %in% INJURY_DEATH_CAUSES) |>
+    rename(cause = value) |>
     group_by(across(all_of(c("scen", "cycle", "cause", grp)))) |>
     summarise(value = dplyr::n(), .groups = "drop") |>
     diff_vs_reference(by = c("cause", grp))
@@ -320,15 +353,17 @@ deaths_imd     <- diff_vs_reference(deaths_imd_raw,   by = "imd10")
 deaths_agegroup_cycle  <- diff_vs_reference(deaths_agegroup_cycle_raw,   by = "agegroup_cycle")
 
 
+# Road deaths are left out of the tables the app shows (overall, gender, lad,
+# imd): it appends deaths_injury_* to them, so they would be counted twice.
 diseases_overall <- diff_vs_reference(diseases_all_cycle, by = "cause")
 diseases_gender  <- incidence |>
-  filter(!value %in% c("dead","healthy","null")) |>
+  filter(!grepl("dead|healthy|null", value)) |>
   rename(cause = value) |> 
   group_by(cause, scen, cycle, gender) |> 
   summarise(value = dplyr::n(), .groups = "drop") |>
   diff_vs_reference(by = c("gender", "cause"))
 diseases_lad     <- incidence |>
-  filter(!value %in% c("dead","healthy","null")) |>
+  filter(!grepl("dead|healthy|null", value)) |>
   rename(cause = value) |> 
   group_by(cause, scen, cycle, ladnm) |> summarise(value = dplyr::n(), .groups = "drop") |>
   diff_vs_reference(by = c("ladnm", "cause"))
@@ -338,7 +373,7 @@ diseases_agegroup_cycle     <- incidence |>
   group_by(cause, scen, cycle, agegroup_cycle) |> summarise(value = dplyr::n(), .groups = "drop") |>
   diff_vs_reference(by = c("agegroup_cycle", "cause"))
 diseases_imd     <- incidence |>
-  filter(!value %in% c("dead","healthy","null")) |>
+  filter(!grepl("dead|healthy|null", value)) |>
   rename(cause = value) |> 
   group_by(cause, scen, cycle, imd10) |> summarise(value = dplyr::n(), .groups = "drop") |>
   diff_vs_reference(by = c("imd10", "cause"))
@@ -520,9 +555,18 @@ calc_asr <- function(data_cases, causes, people, ref_weights,
       filter(value == cause, cycle >= min_cycle) |>
       group_by(across(all_of(all_group_cols))) |>
       summarise(cases = dplyr::n(), .groups = "drop")
-    crude_rates <- crude_counts |>
-      left_join(pop_counts, by = all_group_cols) |>
-      mutate(crude_rate = if_else(pop > 0, cases / pop * 1e5, NA_real_)) |>
+    if (!nrow(crude_counts)) return(NULL)
+    # Start from the population, so that a cycle with people but no cases has a
+    # rate of 0. Without those rows the average over avg_cycles would be taken
+    # only over the cycles with cases, which overstates rare causes (e.g. road
+    # deaths). Groups with no cases in any scenario or cycle (e.g. endometrial
+    # cancer in men) are still left out.
+    pop_cause <- if (length(group_vars))
+      semi_join(pop_counts, crude_counts, by = group_vars) else pop_counts
+    crude_rates <- pop_cause |>
+      left_join(crude_counts, by = all_group_cols) |>
+      mutate(cases = dplyr::coalesce(cases, 0L),
+             crude_rate = if_else(pop > 0, cases / pop * 1e5, NA_real_)) |>
       filter(!is.na(crude_rate))
     std_rates <- crude_rates |>
       left_join(ref_weights, by = join_vars) |>
@@ -618,9 +662,9 @@ calc_age_specific <- function(data_cases, causes, people, group_vars = character
       group_by(across(all_of(group_cols))) |>
       summarise(cases = dplyr::n(), .groups = "drop")
     # Drive the join from the population side so bands with a denominator but
-    # no cases return a rate of 0 rather than vanishing from the output. (In
-    # calc_asr() the missing rows were harmless -- they contribute 0 to the
-    # sum -- but here they would appear as gaps in the by-age series.)
+    # no cases return a rate of 0 rather than vanishing from the output (as in
+    # calc_asr()): they would be gaps in the by-age series, and would be left
+    # out of the average over cycles.
     per_cycle <- pop_counts |>
       left_join(case_counts, by = group_cols) |>
       mutate(cases = dplyr::coalesce(cases, 0L),
